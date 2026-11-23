@@ -71,7 +71,7 @@ TOOL_FAILURE_WINDOW_SECONDS = 60
 
 TOOLS_NEEDING_CHANNEL_ID = {
     "end_call",
-    "file_read", "file_write", "file_grep", "file_list", "file_search",
+    "file_read", "file_write", "file_edit", "file_grep", "file_list", "file_search",
     "message_search",
     "schedule_cron", "list_cronjobs", "cancel_cronjob", "spawn_subagent", "stop_running_activity", "update_soul", "read_soul",
     "remember", "recall_memories",

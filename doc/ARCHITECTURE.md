@@ -342,8 +342,9 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 
 | Tool | Description | Tier |
 |------|-------------|------|
-| `file_read(path)` | Read file within context | KNOWN+ |
-| `file_write(path, content)` | Write file within context | KNOWN+ |
+| `file_read(path, offset?, limit?)` | Read file within context; paged (1-based offset/limit, capped at `files.read_max_chars` with a resume hint) | KNOWN+ |
+| `file_write(path, content, allow_shrink?)` | Atomically write/replace file within context (rotating `.backups/` copy; shrink guard unless `allow_shrink=true`) | KNOWN+ |
+| `file_edit(path, old_text, new_text, replace_all?)` | Replace an exact unique snippet in an existing file (preferred over `file_write` for modifications) | KNOWN+ |
 | `file_grep(pattern, path)` | Search files within context | KNOWN+ |
 | `file_list(path)` | List directory contents | KNOWN+ |
 | `file_search(pattern, path)` | Glob-based file search | KNOWN+ |
@@ -377,6 +378,8 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 | `retranscribe_audio(filename)` | Re-transcribe a retained voice message via the alternate STT backend | KNOWN+ |
 
 The built-in email tools have been removed; privileged users can instruct the agent to author a personalized email-sending script in their channel workspace using the file and bash tools.
+
+**Why file tools are shaped this way:** tool results are capped at `chat.tool_result_max_chars` (8000) within a turn and shrunk to `chat.history_tool_result_max_chars` (500) when replayed as history, so a model that re-emits a whole file from context routinely loses the tail — the classic truncated-rewrite corruption. Three mechanisms address this: `file_read` pages (`offset`/`limit`, capped at `files.read_max_chars` = 6000, with a resume hint; a single line longer than the budget is cut with a note) so even large files stay fully readable; `file_edit` replaces an exact, unique snippet so edits never touch the rest of the file; and `file_write` is atomic (tmp + `os.replace`), keeps `files.backup_keep` (default 3) rotating backups under `.backups/`, and a shrink guard refuses overwrites that shrink an existing file by more than `files.shrink_guard_ratio` (default 0.5, minimum file size 512 bytes) unless `allow_shrink=true`. `.backups/` is hidden from `file_list`/`file_search`/`file_grep`. Note: `bash`-based writes (privileged users) remain unguarded.
 
 **Tool Execution Model**:
 - Tools execute sequentially (LLM waits for result before continuing)
@@ -2185,6 +2188,12 @@ chat:
   history_tool_result_max_chars: 500  # replayed-history tool results: per-result cap (chars)
   turn_compaction_threshold_tokens: 60000  # within-turn tier-2 threshold: clear old tool results
   read_receipts: true              # mark the user's message read only when its turn ends
+
+files:                             # file tools (file_read/file_write/file_edit); hot-reloadable
+  read_max_chars: 6000             # max chars file_read returns per call (floor 1000; keep below chat.tool_result_max_chars)
+  backup_enabled: true             # keep a rotating backup of the previous content before overwriting
+  backup_keep: 3                   # backups kept per original path under .backups/ (0 = none)
+  shrink_guard_ratio: 0.5          # refuse file_write overwrites that shrink a file by more than this fraction (0 = disable)
 
 consent:                           # approval polls (consent.py); hot-reloadable, read per poll
   timeout_minutes: 120             # chat: the turn waits paused on the poll

@@ -148,3 +148,12 @@ decides whether an inbound Signal message is handled:
   engine of `tts.default_language`.
 - One call at a time; group calls are not supported.
 
+## File tools
+
+**Status:** open (minor)
+
+- `bash`-based writes remain unguarded: the shrink guard and `.backups/`
+  backups cover only `file_write`/`file_edit`. A privileged bash command
+  (`cat >`, `sed -i`, ...) can still clobber or truncate a file with no
+  backup and no size check.
+

@@ -8,6 +8,7 @@ TOOL_PERMISSIONS: dict[UserTier, set[str]] = {
     UserTier.PRIVILEGED: {
         "file_read",
         "file_write",
+        "file_edit",
         "file_grep",
         "file_list",
         "file_search",
@@ -46,6 +47,7 @@ TOOL_PERMISSIONS: dict[UserTier, set[str]] = {
     UserTier.KNOWN: {
         "file_read",
         "file_write",
+        "file_edit",
         "file_grep",
         "file_list",
         "file_search",

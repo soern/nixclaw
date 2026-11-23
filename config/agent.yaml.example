@@ -185,6 +185,25 @@ chat:
   # finished the turn it triggered; mid-turn the message stays "delivered".
   read_receipts: true
 
+# File tools (file_read / file_write / file_edit). Hot-reloadable.
+# read_max_chars: file_read's own per-call page budget. Keep it BELOW
+# chat.tool_result_max_chars so the harness' blind cut never fires on a file
+# read - file_read adds a resume hint instead of a lossy ellipsis.
+# backup_enabled/backup_keep: file_write and file_edit save the previous
+# version to <channel>/.backups/ before overwriting; the newest backup_keep
+# versions per file are kept. The .backups/ dir is hidden from
+# file_list/file_search/file_grep and the webui file browser; file_read and
+# file_edit can still read it to restore a backup.
+# shrink_guard_ratio: refuse a full file_write overwrite that leaves the file
+# smaller than this fraction of its previous size (the signature of a
+# truncated LLM rewrite). 0 = disable the guard. Bypass per call with
+# allow_shrink=true.
+files:
+  read_max_chars: 6000
+  backup_enabled: true
+  backup_keep: 3
+  shrink_guard_ratio: 0.5
+
 cron:
   poll_interval_seconds: 60
   max_failure_count: 3  # consecutive failures before terminal action (recurring → reschedule; one-time → notify + delete)
@@ -246,7 +265,7 @@ webui:
   token_expiry_days: 90               # browser session lifetime; 0 = never expires
   max_upload_mb: 50                   # per upload request (Signal sends attachments base64 in JSON); webinterface.yaml max_upload_mb must be >= this
   editor_max_kb: 1024                 # largest file the text editor saves
-  hidden_paths: [browser, memories]   # workspace paths hidden from the file browser
+  hidden_paths: [browser, memories, .backups]   # workspace paths hidden from the file browser
   text_extensions: [.md, .txt, .py, .sh, .json, .yaml, .yml, .toml, .ini, .cfg, .csv, .log, .js, .css, .html, .xml, .conf, .env]
   code_requests_per_number_per_hour: 5
   code_requests_per_ip_per_hour: 20

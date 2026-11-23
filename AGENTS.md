@@ -84,7 +84,7 @@ No `pytest.ini`/`pyproject.toml` — pytest uses rootdir auto-detection. No form
 - `soul.py` - Per-channel persona management (channel `SOUL.md` > `config/prompts/custom/soul.md` > `default/soul.md`)
 - `debug_log.py` - debug logging helpers (see `doc/DEBUGGING.md`)
 - `tools/` - Tool implementations organized by domain:
-  - `files.py` - File read/write/grep/list/search (KNOWN+ tier)
+  - `files.py` - File read/write/edit/grep/list/search (KNOWN+ tier): `file_read` with paging (`offset`/`limit` + a resume hint, capped at `files.read_max_chars` so the harness' blind cut never fires), `file_edit` (exact unique snippet replace - preferred over full rewrites, never re-emits untouched content), atomic `file_write` (tmp + `os.replace`; rotating `.backups/` of previous versions, `files.backup_keep`; a shrink guard refuses overwrites that shrink an existing file by more than `files.shrink_guard_ratio` unless `allow_shrink=true`); `.backups/` is hidden from `file_list`/`file_search`/`file_grep`
   - `bash.py` - Bash execution (PRIVILEGED only): own process group (`start_new_session`, timeout = `killpg` incl. `nohup &` children), stdout/stderr as separate pipes merged for the model, partial output on timeout, output included in the error on non-zero exit, explicit message when background children held the pipes open; sets `NIXCLAW_CHANNEL_ID`, detects consent markers (`_ConsentWatch`), refuses commands mentioning `NIXCLAW_CONSENT`
   - `browse.py` - Browser tools (web_search, browser_navigate, browser_interact, browser_screenshot, browser_evaluate) on top of `browser_client.py` (KNOWN+); resolves the running turn's browser scope (`registry.get_current_browser_scope()`, channel scope if no turn Context) and serializes calls per scope; `close_browser_scope` frees a background run's scope
   - `browser_client.py` - `BrowserManager`: Python playwright over websocket to the browser container; one BrowserContext+page per browser scope (see Concurrency below), cookie persistence via `storage_state` for chat scopes only (`browser_cookies.py`)
@@ -145,7 +145,7 @@ Steps 3-6 (plus attachment download + STT and DB persistence) live in the shared
 ### User Tiers
 Defined in `src/nixclaw_agent/auth.py` (`TOOL_PERMISSIONS` dict); enforced in `src/nixclaw_agent/tools/registry.py`.
 - **PRIVILEGED**: All tools including bash, cron, subagents, memory, debug tools
-- **KNOWN**: File ops, browse, message search, read_soul, analyze_image, attachments, image generation, TTS, channel/message mode - NO bash/cron/memory
+- **KNOWN**: File ops (incl. `file_edit`), browse, message search, read_soul, analyze_image, attachments, image generation, TTS, channel/message mode - NO bash/cron/memory
 - **UNKNOWN**: `get_skill` only. Whether an UNKNOWN sender is answered at all is a separate rule (`auth.unknown_users`, see Message Processing Pipeline step 1): 1:1 off by default, groups only while a KNOWN/PRIVILEGED user is a member
 
 There are no built-in email tools; privileged users can have the agent author an email-sending script in their channel workspace using the file and bash tools.
@@ -239,7 +239,7 @@ Follow `process/DEVELOPMENT_PROCESS.md` for feature and bug-fix work: Analysis -
 - **Never hardcode prompt text in code.** To add a prompt: put the default text in `config/prompts/default/<file>.md` (or a key in a default `.yaml`), add ONE `PromptSpec` row to `prompts.REGISTRY`, use `prompts.current().text(name)` / `.render(name, **values)`. Extra whole-document yaml goes in `EXTRA_YAML_FILES`.
 - `custom/` is git-ignored and optional (custom `.md` replaces default; `.yaml` merges per leaf key; unknown custom key = error; missing default = fatal at startup). `{{name}}` placeholders, single-pass, unknown = error, omitted OK; required control tokens (e.g. `__MUTE__`) validated. User guide: `config/prompts/README.md`.
 - Tool descriptions are in `tool-descriptions.yaml`; `TOOL_DEFINITIONS` holds only schemas and `ToolRegistry.register` takes no description. Every tool param needs a default entry (`""` allowed).
-- Reload: `/reload` (PRIVILEGED, 1:1) or SIGHUP re-reads `agent.yaml` + prompts, all-or-nothing (on error the previous state stays). Hot-applied: `auth.*` (numbers + `unknown_users`), `chat.*`, `agent.name`, `consent.*`, `logging.level`, prompts/tool descriptions; other changed sections report "restart required". Refused if `agent.yaml` missing/empty or `privileged_numbers` empty.
+- Reload: `/reload` (PRIVILEGED, 1:1) or SIGHUP re-reads `agent.yaml` + prompts, all-or-nothing (on error the previous state stays). Hot-applied: `auth.*` (numbers + `unknown_users`), `chat.*`, `files.*`, `agent.name`, `consent.*`, `logging.level`, prompts/tool descriptions; other changed sections report "restart required". Refused if `agent.yaml` missing/empty or `privileged_numbers` empty.
 - Structural tags (`[Voice message: ...]`), stop/reset/mute keyword lists and tool error messages deliberately stay in code.
 
 ## Configuration
@@ -250,6 +250,7 @@ Follow `process/DEVELOPMENT_PROCESS.md` for feature and bug-fix work: Analysis -
 - `agent.name`: @-mention detection in groups and `{{agent_name}}` in the system prompt
 - `chat`: context window + summarization parameters; `chat.single_message` (`mode` off/append/replace, default replace - quote it in YAML, `separator`, `max_edits_per_message`, `max_message_chars`); `chat.read_receipts` (default true)
 - `stt`: voice transcription (`enabled`, `retention_hours` default 1h); `stt.alternate`: second backend for `retranscribe_audio` (`enabled`, `base_url`, `language` (required - no auto-detect), `max_concurrent_requests`/`max_concurrent_wait_seconds`; YAML-only)
+- `files`: file-tool tuning - `read_max_chars` (default 6000, max chars `file_read` returns per call; floor 1000, keep below `chat.tool_result_max_chars`), `backup_enabled` (default true), `backup_keep` (default 3, rotating `.backups/` per original path), `shrink_guard_ratio` (default 0.5, 0 = disable; refuses `file_write` overwrites that shrink a file by more than this fraction); hot-reloadable
 - `image_gen`: FLUX.2 (`enabled`, `base_url`, `max_concurrent_requests`/`max_concurrent_wait_seconds`; `IMAGEGEN_*` env vars override)
 - `tts`: `enabled`, `default_language`, one engine per language under `engines` (`base_url`/`voice`/`max_concurrent_requests`/`max_concurrent_wait_seconds`); `TTS_ENABLED`/`TTS_BASE_URL`/`TTS_TIMEOUT` env vars override the `default_language` engine only
 - `consent`: `timeout_minutes` (default 120, chat) / `background_timeout_minutes` (default 720); hot-reloadable, read per poll
