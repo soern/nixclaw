@@ -13,6 +13,7 @@ import ollama
 from . import prompts
 from .config import OllamaConfig, VllmConfig
 from .debug_log import safe_get_debug_logger
+from .image_alpha import flatten_on_white
 from .skills import load_skills_manifest, load_user_skills_manifest
 from .tools.mute import is_channel_muted
 from .types import Event, Message, Tool, ToolCall, ToolResult
@@ -111,47 +112,85 @@ _IMAGE_PROCESSOR_ERROR_RE = re.compile(
 )
 
 
-def _resize_image_b64(b64_data: str, max_dimension: int) -> str:
-    """Downscale a base64-encoded image so its longest edge is at most
-    max_dimension, preserving aspect ratio. Returns the input unchanged
-    (no re-encode) if it's already within bounds. Always re-encodes as PNG
-    when it does resize, which also fixes callers that mislabel the data
-    URL as image/png regardless of the source format."""
+def _prepare_image_b64(b64_data: str, max_dimension: Optional[int]) -> tuple[str, float]:
+    """Prepare one base64 image for the chat model.
+
+    Returns (b64, transparent_fraction). Images with transparent pixels are
+    composited onto white (image_alpha.flatten_on_white): the model can't
+    see alpha, and the backend would otherwise show the arbitrary RGB values
+    stored under transparent pixels. The fraction lets the caller tell the
+    model in text that the file is transparent. If max_dimension is set, the
+    longest edge is downscaled to it, preserving aspect ratio.
+
+    Returns the input unchanged (no re-encode) when it is opaque and within
+    bounds, or when it can't be decoded at all. Re-encodes as PNG whenever it
+    changes the image, which also fixes callers that mislabel the data URL
+    as image/png regardless of the source format."""
     from PIL import Image
     import io
 
-    raw = base64.b64decode(b64_data)
-    with Image.open(io.BytesIO(raw)) as opened:
+    try:
+        raw = base64.b64decode(b64_data)
+        opened = Image.open(io.BytesIO(raw))
+    except Exception as e:
+        LOG.debug(f"image could not be decoded, sent unchanged: {e}")
+        return b64_data, 0.0
+    with opened:
         width, height = opened.size
-        if max(width, height) <= max_dimension:
-            return b64_data
-        scale = max_dimension / max(width, height)
-        new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
-        converted = opened.convert("RGB") if opened.mode not in ("RGB", "L") else opened
-        resized = converted.resize(new_size, Image.Resampling.LANCZOS)
+        needs_resize = max_dimension is not None and max(width, height) > max_dimension
+        image, fraction = flatten_on_white(opened)
+        if not needs_resize and fraction == 0.0:
+            return b64_data, 0.0
+        if needs_resize:
+            assert max_dimension is not None
+            scale = max_dimension / max(width, height)
+            new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+            if image.mode not in ("RGB", "L"):
+                # Opaque by now (flatten_on_white handled transparency), so
+                # convert("RGB") can't expose hidden pixels.
+                image = image.convert("RGB")
+            image = image.resize(new_size, Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        resized.save(buf, format="PNG")
-        return base64.b64encode(buf.getvalue()).decode("utf-8")
+        image.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("utf-8"), fraction
 
 
 def _apply_image_cap(messages: list[dict], max_dimension: Optional[int]) -> list[dict]:
-    """Return messages with any attached images downscaled to max_dimension.
-    Operates on the original base64 data in each message's "images" list
-    (never re-shrinks an already-shrunk copy), so repeated calls with
-    different caps don't compound quality loss. A no-op (returns messages
-    unchanged) when max_dimension is None."""
-    if max_dimension is None:
-        return messages
+    """Return messages with every attached image prepared for the model
+    (_prepare_image_b64): transparency flattened onto white and, if
+    max_dimension is set, downscaled to it. Operates on the original base64
+    data in each message's "images" list (never re-shrinks an
+    already-shrunk copy), so repeated calls with different caps don't
+    compound quality loss.
+
+    A message with at least one transparent image also gets an
+    "image_alpha" list (transparent fraction per image, parallel to
+    "images"); _image_alpha_note turns an entry into the text note sent
+    next to that image. The key must be stripped before the message goes
+    to a backend."""
     result = []
     for msg in messages:
         images = msg.get("images")
         if images:
             new_msg = dict(msg)
-            new_msg["images"] = [_resize_image_b64(b64, max_dimension) for b64 in images]
+            prepared = [_prepare_image_b64(b64, max_dimension) for b64 in images]
+            new_msg["images"] = [b64 for b64, _ in prepared]
+            fractions = [fraction for _, fraction in prepared]
+            new_msg.pop("image_alpha", None)
+            if any(fractions):
+                new_msg["image_alpha"] = fractions
             result.append(new_msg)
         else:
             result.append(msg)
     return result
+
+
+def _image_alpha_note(fraction: float) -> Optional[str]:
+    """Text note for an image that was flattened onto white, else None."""
+    if not fraction:
+        return None
+    pct = round(fraction * 100)
+    return prompts.current().render("image-alpha-note", percent=str(pct) if pct > 0 else "<1")
 
 
 # Token budget constants for dynamic max_tokens computation
@@ -626,6 +665,13 @@ class LLMClient:
         ollama_messages = []
         for msg in messages:
             if isinstance(msg, dict):
+                if msg.get("images"):
+                    # Flatten transparency onto white; Ollama messages have
+                    # no per-image text parts, so the notes go into content.
+                    msg = _apply_image_cap([msg], None)[0]
+                    notes = [n for n in map(_image_alpha_note, msg.pop("image_alpha", [])) if n]
+                    if notes:
+                        msg["content"] = "\n\n".join([msg.get("content") or "", *notes]).strip()
                 ollama_messages.append(msg)
             elif isinstance(msg, Message):
                 role = "assistant" if msg.is_outgoing else "user"
@@ -827,11 +873,15 @@ class VLLMClient:
                 content_parts = []
                 if msg.get("content") and msg["content"] != "[Attachment]":
                     content_parts.append({"type": "text", "text": msg["content"]})
-                for img_b64 in msg["images"]:
+                alpha = msg.get("image_alpha") or []
+                for i, img_b64 in enumerate(msg["images"]):
                     content_parts.append({
                         "type": "image_url",
                         "image_url": {"url": f"data:image/png;base64,{img_b64}"}
                     })
+                    note = _image_alpha_note(alpha[i] if i < len(alpha) else 0.0)
+                    if note:
+                        content_parts.append({"type": "text", "text": note})
                 transformed.append({
                     "role": msg["role"],
                     "content": content_parts if content_parts else msg.get("content", ""),

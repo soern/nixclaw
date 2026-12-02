@@ -342,8 +342,9 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 
 | Tool | Description | Tier |
 |------|-------------|------|
-| `file_read(path)` | Read file within context | KNOWN+ |
-| `file_write(path, content)` | Write file within context | KNOWN+ |
+| `file_read(path, offset?, limit?)` | Read file within context; paged (1-based offset/limit, capped at `files.read_max_chars` with a resume hint) | KNOWN+ |
+| `file_write(path, content, allow_shrink?)` | Atomically write/replace file within context (rotating `.backups/` copy; shrink guard unless `allow_shrink=true`) | KNOWN+ |
+| `file_edit(path, old_text, new_text, replace_all?)` | Replace an exact unique snippet in an existing file (preferred over `file_write` for modifications) | KNOWN+ |
 | `file_grep(pattern, path)` | Search files within context | KNOWN+ |
 | `file_list(path)` | List directory contents | KNOWN+ |
 | `file_search(pattern, path)` | Glob-based file search | KNOWN+ |
@@ -353,7 +354,7 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 | `browser_interact(action, target?, value?)` | click / type / press / back on the current page (Playwright selectors) | KNOWN+ |
 | `browser_screenshot(url?, filename?)` | Take screenshot, save PNG to channel attachments | KNOWN+ |
 | `browser_evaluate(script)` | Run JavaScript inside the page (page.evaluate; no Playwright API access) | KNOWN+ |
-| `web_search(query)` | Search the web | KNOWN+ |
+| `web_search(query)` | Search the web via a configurable engine fallback chain (`search.engines` config, default DuckDuckGo→Startpage→Bing→Ecosia); block detection via multilingual markers + innerText length guard; per-engine deadline (12 s) and overall chain deadline (38 s) | KNOWN+ |
 | `schedule_cron(prompt, when, summary, recurring?, interval_minutes?)` | Schedule task; `summary` is a required ~20-word description shown by `list_cronjobs` | PRIVILEGED |
 | `list_cronjobs(status?, job_id?)` | List scheduled jobs (id + summary + next run + status), or with `job_id` show one job's full prompt | PRIVILEGED |
 | `cancel_cronjob(job_id)` | Cancel scheduled job | PRIVILEGED |
@@ -377,6 +378,8 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 | `retranscribe_audio(filename)` | Re-transcribe a retained voice message via the alternate STT backend | KNOWN+ |
 
 The built-in email tools have been removed; privileged users can instruct the agent to author a personalized email-sending script in their channel workspace using the file and bash tools.
+
+**Why file tools are shaped this way:** tool results are capped at `chat.tool_result_max_chars` (8000) within a turn and shrunk to `chat.history_tool_result_max_chars` (500) when replayed as history, so a model that re-emits a whole file from context routinely loses the tail — the classic truncated-rewrite corruption. Three mechanisms address this: `file_read` pages (`offset`/`limit`, capped at `files.read_max_chars` = 6000, with a resume hint; a single line longer than the budget is cut with a note) so even large files stay fully readable; `file_edit` replaces an exact, unique snippet so edits never touch the rest of the file; and `file_write` is atomic (tmp + `os.replace`), keeps `files.backup_keep` (default 3) rotating backups under `.backups/`, and a shrink guard refuses overwrites that shrink an existing file by more than `files.shrink_guard_ratio` (default 0.5, minimum file size 512 bytes) unless `allow_shrink=true`. `.backups/` is hidden from `file_list`/`file_search`/`file_grep`. Note: `bash`-based writes (privileged users) remain unguarded.
 
 **Tool Execution Model**:
 - Tools execute sequentially (LLM waits for result before continuing)
@@ -900,9 +903,31 @@ See "Browser scopes" in the Concurrency Model section below. Every context is cr
 with `browser.user_agent`: by default (empty config) it is derived from the connected
 browser's real Chromium version and presented as a standard non-headless Chrome UA
 (Playwright's own UA advertises `HeadlessChrome` and many sites block it); a
-non-empty config value is used verbatim. When `browser.hide_automation` is on
-(default), every context also gets an init script forcing `navigator.webdriver`
-to false (CDP-driven Chromium reports true otherwise).
+non-empty config value is used verbatim. In automatic-User-Agent mode the context
+also gets a matching `Sec-CH-UA` header (Playwright does NOT normalize its own
+client hints to the UA override — sending the contradictory header is what
+triggered DuckDuckGo 403s); with a pinned UA, no brands are fabricated. When
+`browser.hide_automation` is on (default), every context gets an init script
+forcing `navigator.webdriver` to false plus `window.chrome`, `pdfViewerEnabled`
+and `deviceMemory` (CDP-driven Chromium otherwise leaks all of these).
+Contexts are created with `browser.locale`/`browser.timezone_id` and the
+configured `browser.accept_language` as an `Accept-Language` header (see the
+known limitation in `doc/ISSUES.md` re: Playwright's locale collapsing the
+q-value list).
+
+`web_search` uses a configurable engine fallback chain (`search.engines` in `agent.yaml`,
+shipped default: DuckDuckGo → Startpage → Bing → Ecosia). For each engine it primes the
+homepage once per scope when configured (`browser_client._primed`), navigates with a
+shortened 10 s timeout, and classifies the result on the body's **innerText** (not the aria
+snapshot, which is padded with redirect URLs): HTTP ≥ 400, a multilingual block-marker set
+(`BLOCK_MARKERS` in `browse.py`), or a length guard below `search.min_result_chars` all count
+as blocked. Blocked engines go into a per-engine cooldown (`search.engine_cooldown_minutes`,
+shared process-globally); `search.prefer_last_working` reorders the chain to start at the last
+engine that succeeded. Hard budgets: 12 s per engine, 38 s for the whole chain (inside the
+45 s tool budget); when the chain aborts, the error names the engines tried and the ones left
+untried. Contexts also get `browser.locale`/`timezone_id` and, in automatic-User-Agent mode,
+a matching `Sec-CH-UA` header (additive `set_extra_http_headers`; never sent when an explicit
+UA is pinned). Residual leaks: see "Browser tools" in `doc/ISSUES.md`.
 
 ---
 
@@ -2116,7 +2141,16 @@ signal:
 browser:
   ws_url: "ws://localhost:8931"     # Playwright server websocket; BROWSER_WS_URL env var overrides
   # user_agent: "..."               # Context User-Agent; empty (default) = auto: real Chromium version as a standard non-headless Chrome UA
-  # hide_automation: true           # per-context init script forcing navigator.webdriver=false
+  # hide_automation: true           # per-context init script forcing navigator.webdriver=false + window.chrome/pdfViewerEnabled/deviceMemory
+  # locale: "en-US"                 # BrowserContext locale (restart required; applies to newly created contexts)
+  # accept_language: "en-US,en;q=0.9"  # Accept-Language header (see doc/ISSUES.md: Playwright locale collapses q-value list)
+  # timezone: "Europe/London"       # BrowserContext timezone_id
+
+search:                             # web_search engine fallback chain; hot-reloadable, pure data read per call
+  # engines: ["duckduckgo", "startpage", "bing", "ecosia"]   # ordered chain; valid: duckduckgo, startpage, bing, ecosia, mojeek, yahoo
+  # engine_cooldown_minutes: 15     # skip a blocked engine for this long (0 = never skip)
+  # prefer_last_working: true       # start the chain at the engine that last succeeded
+  # min_result_chars: 800           # results page shorter than this = treated as blocked (language-independent)
 
 image_gen:
   enabled: false                    # kill switch; set true when the flux2 server is running
@@ -2185,6 +2219,12 @@ chat:
   history_tool_result_max_chars: 500  # replayed-history tool results: per-result cap (chars)
   turn_compaction_threshold_tokens: 60000  # within-turn tier-2 threshold: clear old tool results
   read_receipts: true              # mark the user's message read only when its turn ends
+
+files:                             # file tools (file_read/file_write/file_edit); hot-reloadable
+  read_max_chars: 6000             # max chars file_read returns per call (floor 1000; keep below chat.tool_result_max_chars)
+  backup_enabled: true             # keep a rotating backup of the previous content before overwriting
+  backup_keep: 3                   # backups kept per original path under .backups/ (0 = none)
+  shrink_guard_ratio: 0.5          # refuse file_write overwrites that shrink a file by more than this fraction (0 = disable)
 
 consent:                           # approval polls (consent.py); hot-reloadable, read per poll
   timeout_minutes: 120             # chat: the turn waits paused on the poll

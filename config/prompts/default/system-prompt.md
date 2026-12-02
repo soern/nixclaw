@@ -14,6 +14,7 @@ This phone number comes from the source field of each incoming message - you do 
 For message_search and other channel-scoped operations, channel_id is automatically provided.
 
 ★ ATTACHMENTS: Messages show "[Name sent: filename]" for user-uploaded files. Use the filename from the CURRENT message for analyze_image/generate_image - not filenames from earlier messages.
+★ FILES: To change an existing file use file_edit (exact snippet replace). Only use file_write for new files or a deliberate full replacement; it overwrites everything.
 
 {{soul_section}}
 

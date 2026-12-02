@@ -129,3 +129,64 @@ class TestGenerateImageTool:
             result = await imagegen_ops.generate_image("x", channel_id="chan1")
         assert result.success is False
         assert "timed out" in result.error
+
+
+def _png(mode: str, color, size=(20, 20), transparent_box=None) -> bytes:
+    """Build a real PNG; transparent_box=(x0, y0, x1, y1) gets alpha 0."""
+    import io
+
+    from PIL import Image
+
+    im = Image.new(mode, size, color)
+    if transparent_box:
+        clear = (0, 255, 0, 0) if mode == "RGBA" else (0, 0)
+        im.paste(Image.new(mode, (transparent_box[2] - transparent_box[0],
+                                  transparent_box[3] - transparent_box[1]), clear),
+                 transparent_box[:2])
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_FILENAME_RE = r"generated_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[a-z0-9]{4}\.png"
+
+
+class TestGenerateImageTransparencyNote:
+    @pytest.mark.asyncio
+    async def test_rgba_with_transparency_gets_note(self, cfg):
+        png = _png("RGBA", (255, 0, 0, 255), size=(10, 10), transparent_box=(0, 0, 10, 5))
+        with _mock_client(generate_result=png):
+            result = await imagegen_ops.generate_image("a logo", channel_id="chan1")
+        assert result.success is True
+        m = re.fullmatch(rf"({_FILENAME_RE}) \((.*)\)", result.output)
+        assert m, result.output
+        assert "RGBA PNG with transparency: 50% of pixels transparent" in m.group(2)
+        assert "alpha channel is intact" in m.group(2)
+        assert (cfg.paths.data_dir / "chan1" / "attachments" / m.group(1)).read_bytes() == png
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("png", [
+        _png("RGB", (255, 0, 0)),
+        _png("RGBA", (255, 0, 0, 255)),
+    ], ids=["rgb", "opaque-rgba"])
+    async def test_opaque_images_get_bare_filename(self, cfg, png):
+        with _mock_client(generate_result=png):
+            result = await imagegen_ops.generate_image("a logo", channel_id="chan1")
+        assert re.fullmatch(_FILENAME_RE, result.output)
+
+    @pytest.mark.asyncio
+    async def test_steps_clamped_and_transparency_combined(self, cfg, monkeypatch):
+        monkeypatch.setattr(cfg.image_gen, "max_steps", 4)
+        png = _png("LA", (128, 255), size=(10, 10), transparent_box=(0, 0, 10, 1))
+        with _mock_client(generate_result=png):
+            result = await imagegen_ops.generate_image("a logo", steps=99, channel_id="chan1")
+        m = re.fullmatch(rf"({_FILENAME_RE}) \(steps clamped to 4; RGBA PNG with transparency: 10% .*\)",
+                         result.output)
+        assert m, result.output
+
+    @pytest.mark.asyncio
+    async def test_undecodable_bytes_do_not_fail_tool(self, cfg):
+        with _mock_client(generate_result=b"\x89PNG-garbage"):
+            result = await imagegen_ops.generate_image("a logo", channel_id="chan1")
+        assert result.success is True
+        assert re.fullmatch(_FILENAME_RE, result.output)

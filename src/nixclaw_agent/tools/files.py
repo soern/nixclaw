@@ -7,6 +7,8 @@ restricted to the context directory for each channel.
 import logging
 import os
 import re
+import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -21,6 +23,8 @@ LOG = logging.getLogger(__name__)
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"}
+
+SHRINK_GUARD_MIN_BYTES = 512
 
 
 def _get_attachments_dir(channel_id: str) -> Path:
@@ -308,12 +312,82 @@ def _get_context_dir(channel_id: str) -> Path:
     return get_context_dir(channel_id)
 
 
-def file_read(path: str, channel_id: str) -> ToolResult:
+# ---------------------------------------------------------------------------
+# Internal write/backup helpers
+# ---------------------------------------------------------------------------
+
+def _atomic_write(target: Path, content: str, context_dir: Path, *, backup: bool = True) -> None:
+    """Write content atomically via a tmp file in the same directory + os.replace.
+
+    If `backup` is True and the target already exists, a backup copy is made
+    before the replace.
+    """
+    if backup and target.exists():
+        _make_backup(target, context_dir)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        # Preserve existing file mode, or set 0644 for new files
+        if target.exists():
+            os.chmod(tmp_path, target.stat().st_mode & 0o777)
+        else:
+            os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _make_backup(target: Path, context_dir: Path) -> None:
+    """Copy the current file to .backups/<rel_path>.<YYYYmmdd-HHMMSS>.bak."""
+    try:
+        rel = target.relative_to(context_dir)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_dir = context_dir / ".backups" / str(rel.parent)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / f"{rel.name}.{ts}.bak"
+        shutil.copy2(target, backup_path)
+        _prune_backups(backup_dir, rel.name)
+    except Exception as e:
+        LOG.warning("Backup failed for %s: %s", target, e)
+
+
+def _prune_backups(backup_dir: Path, original_name: str) -> None:
+    """Keep only the newest `backup_keep` backups for a given original filename."""
+    keep = config.files.effective_backup_keep
+    if keep <= 0:
+        for f in backup_dir.glob(f"{original_name}.*.bak"):
+            f.unlink(missing_ok=True)
+        return
+    backups = sorted(backup_dir.glob(f"{original_name}.*.bak"), key=lambda p: p.name)
+    for old in backups[:max(0, len(backups) - keep)]:
+        old.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Public file tools
+# ---------------------------------------------------------------------------
+
+def file_read(path: str, channel_id: str, offset: int = 1, limit: Optional[int] = None) -> ToolResult:
     """Read a file within the context directory (sandboxed).
+
+    Supports offset/limit for line-based paging. When the file (or selected
+    slice) exceeds the configured read_max_chars budget, the output is
+    truncated at the last complete line that fits, with a resume hint.
 
     Args:
         path: Relative path within the context directory
         channel_id: The channel ID to scope file operations to
+        offset: First line to read (1-based, default 1)
+        limit: Maximum number of lines to return (default: all)
 
     Returns:
         ToolResult with file contents or error
@@ -346,13 +420,113 @@ def file_read(path: str, channel_id: str) -> ToolResult:
                 error=f"Not a file: {path}",
             )
 
-        content = target_path.read_text()
-        return ToolResult(
-            name="file_read",
-            success=True,
-            output=content,
-            error=None,
-        )
+        if offset < 1:
+            return ToolResult(
+                name="file_read",
+                success=False,
+                output=None,
+                error=f"offset must be >= 1 (1-based line number), got {offset}",
+            )
+        if limit is not None and limit < 1:
+            return ToolResult(
+                name="file_read",
+                success=False,
+                output=None,
+                error=f"limit must be >= 1 if given, got {limit}",
+            )
+
+        try:
+            with open(target_path, "r", encoding="utf-8", newline="") as f:
+                content = f.read()
+        except UnicodeDecodeError:
+            return ToolResult(
+                name="file_read",
+                success=False,
+                output=None,
+                error=f"Not a UTF-8 text file: {path}",
+            )
+        all_lines = content.splitlines(keepends=True)
+        total = len(all_lines)
+
+        if offset > total:
+            return ToolResult(
+                name="file_read",
+                success=True,
+                output=f"[{path}: {total} lines total; offset {offset} is past the end of the file]",
+                error=None,
+            )
+
+        end_idx = total if limit is None else min(offset - 1 + limit, total)
+        selected = all_lines[offset - 1 : end_idx]
+        selected_text = "".join(selected)
+        first = offset
+        last = offset - 1 + len(selected)
+
+        max_chars = config.files.effective_read_max_chars
+        paged = (offset != 1 or limit is not None)
+
+        if len(selected_text) > max_chars:
+            budget = max_chars
+            # A single line alone exceeds the budget (e.g. a minified
+            # one-line file): including it whole would push the output past
+            # the read budget and lose the resume hint to the harness' blind
+            # cut. Include only its first `budget` chars and say so.
+            first_line = selected[0]
+            if len(first_line) > budget:
+                header = f"[{path}: lines {first}-{first} of {total}]\n"
+                cut_note = (
+                    f"\n...[line {first} was cut to {budget} of its {len(first_line)} chars; "
+                    f"the rest of that line cannot be paged - use file_grep for a pattern "
+                    f"or file_edit with a short, unique old_text]"
+                )
+                resume = ""
+                if first + 1 <= total:
+                    resume = (
+                        f"\n...[more lines remain; continue with "
+                        f"file_read(path='{path}', offset={first + 1})]"
+                    )
+                return ToolResult(
+                    name="file_read",
+                    success=True,
+                    output=header + first_line[:budget] + cut_note + resume,
+                    error=None,
+                )
+            # Cut at the last complete line that fits within budget.
+            out_lines: list[str] = []
+            used = 0
+            for line in selected:
+                if used + len(line) > budget and out_lines:
+                    break
+                out_lines.append(line)
+                used += len(line)
+            last_fitted = first + len(out_lines) - 1
+            header = f"[{path}: lines {first}-{last_fitted} of {total}]\n"
+            resume_hint = (
+                f"\n...[truncated at line {last_fitted} of {total}; "
+                f"continue with file_read(path='{path}', offset={last_fitted + 1})]"
+            )
+            return ToolResult(
+                name="file_read",
+                success=True,
+                output=header + "".join(out_lines) + resume_hint,
+                error=None,
+            )
+        elif paged:
+            header = f"[{path}: lines {first}-{last} of {total}]\n"
+            return ToolResult(
+                name="file_read",
+                success=True,
+                output=header + selected_text,
+                error=None,
+            )
+        else:
+            # Back-compat: whole file, no paging requested, fits in budget
+            return ToolResult(
+                name="file_read",
+                success=True,
+                output=selected_text,
+                error=None,
+            )
 
     except Exception as e:
         return ToolResult(
@@ -363,13 +537,21 @@ def file_read(path: str, channel_id: str) -> ToolResult:
         )
 
 
-def file_write(path: str, content: str, channel_id: str) -> ToolResult:
+def file_write(path: str, content: str, channel_id: str, allow_shrink: bool = False) -> ToolResult:
     """Write content to a file within the context directory (sandboxed).
+
+    Atomic write via tmp-file + os.replace. If the file already exists,
+    a backup is saved to .backups/ before overwriting.
+
+    A shrink guard refuses overwrites that would reduce the file size by more
+    than `shrink_guard_ratio` (default 50 %) unless `allow_shrink=True` is
+    explicitly set.
 
     Args:
         path: Relative path within the context directory
         content: Content to write to the file
         channel_id: The channel ID to scope file operations to
+        allow_shrink: Set True to bypass the shrink guard
 
     Returns:
         ToolResult with success status or error
@@ -386,19 +568,176 @@ def file_write(path: str, content: str, channel_id: str) -> ToolResult:
                 error="Only files within the context directory can be accessed",
             )
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(content)
+        # Shrink guard
+        if (
+            not allow_shrink
+            and config.files.effective_shrink_guard_ratio > 0
+            and target_path.exists()
+            and target_path.is_file()
+        ):
+            old_size = target_path.stat().st_size
+            new_size = len(content.encode("utf-8"))
+            if old_size >= SHRINK_GUARD_MIN_BYTES and new_size < old_size * config.files.effective_shrink_guard_ratio:
+                ratio_pct = int((1 - new_size / old_size) * 100)
+                return ToolResult(
+                    name="file_write",
+                    success=False,
+                    output=None,
+                    error=(
+                        f"Refusing to overwrite {path}: the new content is {new_size} bytes vs {old_size} bytes on disk "
+                        f"(>{ratio_pct}% smaller). If you only want to change part of the file use file_edit. "
+                        f"To replace the whole file anyway, call file_write again with allow_shrink=true."
+                    ),
+                )
+
+        _atomic_write(target_path, content, context_dir, backup=config.files.backup_enabled)
 
         return ToolResult(
             name="file_write",
             success=True,
-            output=f"Written {len(content)} bytes to {path}",
+            output=f"Written {len(content.encode('utf-8'))} bytes to {path}",
             error=None,
         )
 
     except Exception as e:
         return ToolResult(
             name="file_write",
+            success=False,
+            output=None,
+            error=str(e),
+        )
+
+
+def file_edit(
+    path: str,
+    old_text: str,
+    new_text: str,
+    channel_id: str,
+    replace_all: bool = False,
+) -> ToolResult:
+    """Replace an exact snippet in an existing file within the context directory.
+
+    The `old_text` must appear exactly once (byte-for-byte) unless
+    `replace_all=True`. This is the preferred way to modify existing files:
+    it never requires re-emitting untouched content, so nothing can be lost.
+
+    Args:
+        path: Relative path within the context directory
+        old_text: Exact text to find (must match byte-for-byte)
+        new_text: Replacement text (empty string deletes the snippet)
+        channel_id: The channel ID to scope file operations to
+        replace_all: If True, replace every occurrence instead of requiring a unique match
+
+    Returns:
+        ToolResult with success status or error
+    """
+    try:
+        context_dir = _get_context_dir(channel_id)
+        target_path = (context_dir / path).resolve()
+
+        if not is_within_directory(target_path, context_dir):
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error="Only files within the context directory can be accessed",
+            )
+
+        if not target_path.exists():
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error=f"File not found: {path}",
+            )
+
+        if not target_path.is_file():
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error=f"Not a file: {path}",
+            )
+
+        # Read with newline='' to preserve CRLF as-is (byte-for-byte matching
+        # requires the original line endings; read_text() would normalize them).
+        try:
+            with open(target_path, "r", encoding="utf-8", newline="") as f:
+                content = f.read()
+        except UnicodeDecodeError:
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error=f"Not a UTF-8 text file: {path}",
+            )
+
+        if old_text == new_text:
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error="old_text and new_text are identical; nothing to do",
+            )
+
+        if old_text == "":
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error="old_text must not be empty; use file_write to create a file",
+            )
+
+        count = content.count(old_text)
+        if count == 0:
+            n_lines = len(content.splitlines())
+            line_ending = "CRLF" if "\r\n" in content else "LF"
+            # Cheap whitespace-insensitive check for a helpful hint
+            normalized_content = " ".join(content.split())
+            normalized_old = " ".join(old_text.split())
+            hint = ""
+            if normalized_old in normalized_content:
+                hint = " A whitespace-insensitive match exists (the file's text matches after normalizing whitespace)."
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error=(
+                    f"old_text not found in {path} ({n_lines} lines). "
+                    f"It must match the file byte-for-byte including indentation, trailing spaces and "
+                    f"line endings (this file uses {line_ending}). "
+                    f"Call file_read(path, offset=..., limit=...) and copy the exact text."
+                    f"{hint}"
+                ),
+            )
+
+        if count > 1 and not replace_all:
+            return ToolResult(
+                name="file_edit",
+                success=False,
+                output=None,
+                error=(
+                    f"old_text occurs {count} times in {path}; it must be unique. "
+                    f"Include more surrounding context, or pass replace_all=true to replace every occurrence."
+                ),
+            )
+
+        new_content = content.replace(old_text, new_text)
+        old_lines = len(content.splitlines())
+        new_lines = len(new_content.splitlines())
+
+        _atomic_write(target_path, new_content, context_dir, backup=config.files.backup_enabled)
+
+        return ToolResult(
+            name="file_edit",
+            success=True,
+            output=f"Edited {path}: replaced {count} occurrence(s); {old_lines} -> {new_lines} lines, {len(new_content.encode('utf-8'))} bytes.",
+            error=None,
+        )
+
+    except Exception as e:
+        return ToolResult(
+            name="file_edit",
             success=False,
             output=None,
             error=str(e),
@@ -447,11 +786,13 @@ def file_grep(pattern: str, path: str, channel_id: str) -> ToolResult:
         for file_path in files_to_search:
             if not file_path.is_file():
                 continue
+            rel_path = file_path.relative_to(context_dir)
+            if ".backups" in rel_path.parts:
+                continue
             try:
                 lines = file_path.read_text().splitlines()
                 for i, line in enumerate(lines, 1):
                     if regex.search(line):
-                        rel_path = file_path.relative_to(context_dir)
                         matches.append(f"{rel_path}:{i}: {line.rstrip()}")
             except (UnicodeDecodeError, PermissionError):
                 continue
@@ -521,6 +862,8 @@ def file_list(path: str, channel_id: str) -> ToolResult:
         entries = []
         for entry in sorted(target_path.iterdir()):
             rel_path = entry.relative_to(context_dir)
+            if ".backups" in rel_path.parts:
+                continue
             if entry.is_dir():
                 entries.append(f"{rel_path}/")
             else:
@@ -579,6 +922,8 @@ def file_search(pattern: str, path: str, channel_id: str) -> ToolResult:
             if not is_within_directory(match, context_dir):
                 continue
             rel_path = match.relative_to(context_dir)
+            if ".backups" in rel_path.parts:
+                continue
             if match.is_dir():
                 matches.append(f"{rel_path}/")
             else:

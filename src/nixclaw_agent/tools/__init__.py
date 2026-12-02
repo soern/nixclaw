@@ -88,6 +88,8 @@ TOOL_DEFINITIONS: dict[str, dict] = {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 1},
+                "limit": {"type": "integer", "minimum": 1},
             },
             "required": ["path"],
         },
@@ -98,8 +100,21 @@ TOOL_DEFINITIONS: dict[str, dict] = {
             "properties": {
                 "path": {"type": "string"},
                 "content": {"type": "string"},
+                "allow_shrink": {"type": "boolean"},
             },
             "required": ["path", "content"],
+        },
+    },
+    "file_edit": {
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["path", "old_text", "new_text"],
         },
     },
     "file_grep": {
@@ -439,6 +454,11 @@ def register_all_tools(registry: ToolRegistry) -> None:
         "file_write",
         files.file_write,
         TOOL_DEFINITIONS["file_write"]["params"],
+    )
+    registry.register(
+        "file_edit",
+        files.file_edit,
+        TOOL_DEFINITIONS["file_edit"]["params"],
     )
     registry.register(
         "file_grep",

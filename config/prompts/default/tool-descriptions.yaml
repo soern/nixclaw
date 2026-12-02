@@ -2,14 +2,24 @@
 # An empty param string means the param has no description (nothing is sent).
 # input_images (generate_image) is an array param: its description sits on the param itself.
 file_read:
-  description: Read file within context (sandboxed to data/<channel_id>/). Paths must be inside the channel's context directory.
+  description: 'Read a file within the context (sandboxed). Long files are returned in pages: when a result is truncated it ends with a resume hint - follow it by calling file_read again with the suggested offset until you have the whole file. Paths must be inside the channel''s context directory.'
   params:
     path: ''
+    offset: 'First line to read (1-based, default 1)'
+    limit: 'Maximum number of lines to return (default: all)'
 file_write:
-  description: Write file within context (sandboxed)
+  description: Write a file within the context (sandboxed). Creates a new file or REPLACES an existing one completely - to change part of an existing file use file_edit instead. A backup of the previous content is kept under .backups/. Overwriting an existing file with much smaller content is refused unless allow_shrink is true.
   params:
     path: ''
     content: ''
+    allow_shrink: Confirm an overwrite that makes an existing file much smaller (default false).
+file_edit:
+  description: Replace an exact snippet in an existing file within the context (sandboxed). Preferred over file_write for ANY change to an existing file - it never requires re-sending the untouched parts, so nothing can be lost. old_text must appear exactly once (byte-for-byte, including indentation); include a few surrounding lines to make it unique.
+  params:
+    path: ''
+    old_text: Exact text to replace, copied verbatim from file_read output.
+    new_text: Replacement text. Empty string deletes the snippet.
+    replace_all: Replace every occurrence instead of requiring a unique match (default false).
 file_grep:
   description: Search files within context
   params:
@@ -42,7 +52,7 @@ browser_navigate:
   params:
     url: The URL to open (e.g. 'example.com'). Leave empty to read the current page.
 web_search:
-  description: 'Search the web via Bing with automatic fallback to DuckDuckGo if blocked by CAPTCHA. Give it a plain question or keywords, it returns the search results as text. Example: query=''weather in Berlin tomorrow''. This is the ONLY tool needed for a search - do not call browser_navigate afterwards.'
+  description: 'Search the web. Tries a chain of search engines automatically (DuckDuckGo, Startpage, Bing, Ecosia by default) and returns the first set of usable results as text. Give it a plain question or keywords, it returns the search results. Example: query=''weather in Berlin tomorrow''. If all engines are blocked or time out, the error message names which engines were tried and which were left untried. This is the ONLY tool needed for a search - do not call browser_navigate afterwards.'
   params:
     query: The search query/question
 browser_screenshot:
@@ -118,7 +128,7 @@ send_signal_attachment:
     filename: Filename of the attachment in the attachments/ directory (e.g., 'document.pdf', 'image.jpg')
     caption: Optional caption/text to send with the attachment
 generate_image:
-  description: Generate a new image from a text prompt, or edit/combine one or more existing images (from the channel's attachments/ directory) with a text instruction. Write a rich, detailed prompt yourself - subject, style, lighting, composition. Returns the filename of the generated PNG in the attachments directory; send it to the user with send_signal_attachment. Takes a while (the GPU is shared with the chat model). If it fails with 'insufficient GPU memory', retry once right away with the size the error suggests (or without size) and tell the user the image is smaller than asked; schedule a later retry only if that fails too. After a timeout, do not repeat the same size.
+  description: Generate a new image from a text prompt, or edit/combine one or more existing images (from the channel's attachments/ directory) with a text instruction. Write a rich, detailed prompt yourself - subject, style, lighting, composition. Returns the filename of the generated PNG in the attachments directory; send it to the user with send_signal_attachment (a note in parentheses may follow the filename). For a transparent background, say so explicitly in the prompt (e.g. 'transparent background, alpha channel'); the result is then an RGBA PNG. Takes a while (the GPU is shared with the chat model). If it fails with 'insufficient GPU memory', retry once right away with the size the error suggests (or without size) and tell the user the image is smaller than asked; schedule a later retry only if that fails too. After a timeout, do not repeat the same size.
   params:
     prompt: Rich, detailed description of the desired image (or of the edit to make)
     input_images: Optional filenames of existing images in the attachments/ directory to use as reference for an edit. Send multiple to combine/merge images.

@@ -21,6 +21,13 @@ LOG = logging.getLogger(__name__)
 
 DEBOUNCE_TIMEOUT_MS = 5000
 
+# Shared max attachment budget (seconds) for the inbound httpx read/write
+# timeouts in download_attachment. Mirrors
+# tools/paths.ATTACHMENT_TIMEOUT_MAX_SECONDS but defined locally: importing
+# tools.paths from this module would trigger tools/__init__.py, which imports
+# signal_ops -> this module again (circular, fatal).
+ATTACHMENT_TIMEOUT_MAX_SECONDS = 300.0
+
 # Outbound listener (web interface, web/bus.py): called with (kind, payload)
 # after every successful send of ANY SignalClient instance (main.py's and
 # tools/signal_ops.py's module-level one). kinds: "message" {recipient, text,
@@ -380,6 +387,7 @@ class SignalClient:
         caption: Optional[str] = None,
         publish: bool = True,
         mentions: Optional[list[SignalMention]] = None,
+        timeout: float = 30.0,
     ) -> Optional[int]:
         """Send attachment via signal-cli REST API.
 
@@ -392,6 +400,11 @@ class SignalClient:
             caption: Optional text caption to include with the attachment
             publish: False keeps the send out of the web interface
             mentions: native mention spans over ``caption`` (see mentions.py)
+            timeout: httpx read/write timeout (seconds). Sized to the payload by
+                the caller (tools/signal_ops.py); the default keeps every other
+                caller unchanged. NOTE: httpx read/write are per-socket-operation
+                limits, NOT a total-request deadline - the primary upload-time
+                protection is the caller's outer asyncio budget.
         """
         file_data = Path(file_path).read_bytes()
         b64_data = base64.b64encode(file_data).decode("utf-8")
@@ -414,7 +427,9 @@ class SignalClient:
         body["recipients"] = [api_recipient(recipient)]
         api_url = self._api_url_for(recipient)
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=timeout, write=timeout, pool=10.0)
+        ) as client:
             response = await client.post(
                 f"{api_url}/v2/send",
                 json=body,
@@ -606,7 +621,19 @@ class SignalClient:
         fall back to the mock API (used by tests where the mock serves
         fixture files via /v1/attachments/{fixture_filename}).
         """
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        # Inbound downloads are size-independent (we cannot stat a file we have
+        # not downloaded yet), so use the shared max attachment budget. This
+        # path runs directly on the event loop (not inside the registry's
+        # asyncio.wait_for), so this httpx read timeout is the ONLY bound on a
+        # hung inbound download - keep it bounded, do not raise beyond the cap.
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=ATTACHMENT_TIMEOUT_MAX_SECONDS,
+                write=ATTACHMENT_TIMEOUT_MAX_SECONDS,
+                pool=10.0,
+            )
+        ) as client:
             response = await client.get(f"{self.api_url}/v1/attachments/{attachment_id}")
             if response.status_code != 404 or not config.signal.mock_api_url:
                 response.raise_for_status()

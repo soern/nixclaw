@@ -123,6 +123,8 @@ REGISTRY: tuple[PromptSpec, ...] = (
     PromptSpec("inbound-drain", "system-prompts.yaml", "inbound_drain", _p("message")),
     PromptSpec("context-exceeded", "system-prompts.yaml", "context_exceeded"),
     PromptSpec("analyze-image", "system-prompts.yaml", "analyze_image", _p("query")),
+    PromptSpec("image-alpha-note", "system-prompts.yaml", "image_alpha_note", _p("percent")),
+    PromptSpec("generated-image-transparency", "system-prompts.yaml", "generated_image_transparency", _p("percent")),
     PromptSpec("selector-help", "system-prompts.yaml", "selector_help"),
     PromptSpec("no-page-error", "system-prompts.yaml", "no_page_error"),
     PromptSpec("soul-updated", "system-prompts.yaml", "soul_updated", _p("channel_id")),

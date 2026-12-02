@@ -198,8 +198,8 @@ async def test_404_status_surfaced(channel):
 
 
 async def test_ua_block_status_surfaced(channel):
-    # With the default (Firefox) user agent the mock bot protection lets us
-    # through and serves the human page.
+    # With the default (auto-derived Chrome) user agent the mock bot protection
+    # lets us through and serves the human page.
     result = await browse.browser_navigate(f"{MOCK_BASE}/quirk-ua", channel_id=channel)
     assert result.success, result.error
     assert "HTTP status" not in result.output

@@ -409,6 +409,13 @@ class BrowserConfig:
     # still accepted so existing agent.yaml files keep loading; the former
     # BROWSER_LEASE_WAIT_TIMEOUT_SECONDS env var is ignored.
     lease_wait_timeout_seconds: int = 240
+    # Context-level settings applied to every newly created BrowserContext.
+    # These affect ALL browsing (web_search, browser_navigate, etc.).
+    # They are NOT hot-reloadable: a changed value applies only to contexts
+    # created after a restart.
+    locale: str = "en-US"
+    accept_language: str = "en-US,en;q=0.9"
+    timezone: str = "Europe/London"
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "BrowserConfig":
@@ -425,6 +432,62 @@ class BrowserConfig:
             user_agent=user_agent,
             hide_automation=hide_automation,
             lease_wait_timeout_seconds=data.get("lease_wait_timeout_seconds", 240),
+            locale=data.get("locale", "en-US"),
+            accept_language=data.get("accept_language", "en-US,en;q=0.9"),
+            timezone=data.get("timezone", "Europe/London"),
+        )
+
+
+# Engine names accepted in `search.engines`; must stay in sync with the
+# engine registry in tools/browse.py (ENGINES). Validated at load time.
+VALID_SEARCH_ENGINES = frozenset({"duckduckgo", "startpage", "bing", "ecosia", "mojeek", "yahoo"})
+
+
+@dataclass
+class SearchConfig:
+    """web_search engine fallback chain (tools/browse.py).
+
+    Pure data, read per call, so a /reload applies it immediately.
+    `engines` is the ordered fallback chain; each name must be a key in the
+    engine registry (browse.ENGINES). When an engine blocks a search it is
+    parked for `engine_cooldown_minutes`. `prefer_last_working` reorders the
+    chain to start at the engine that last returned results. `min_result_chars`
+    is the length guard: a results page shorter than this is treated as a
+    block regardless of wording.
+    """
+    engines: list[str] = field(default_factory=lambda: ["duckduckgo", "startpage", "bing", "ecosia"])
+    engine_cooldown_minutes: int = 15
+    prefer_last_working: bool = True
+    min_result_chars: int = 800
+
+    def __post_init__(self) -> None:
+        # Validated at load time so both startup and /reload reject bad values.
+        if not isinstance(self.engines, list) or not all(isinstance(e, str) and e for e in self.engines):
+            raise ValueError("search.engines must be a non-empty list of engine name strings")
+        if not self.engines:
+            raise ValueError("search.engines must not be empty")
+        unknown = [e for e in self.engines if e not in VALID_SEARCH_ENGINES]
+        if unknown:
+            raise ValueError(
+                f"search.engines has unknown engine name(s) {unknown}; "
+                f"valid: {sorted(VALID_SEARCH_ENGINES)}"
+            )
+        for name in ("engine_cooldown_minutes", "min_result_chars"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"search.{name} must be an integer >= 0")
+        if not isinstance(self.prefer_last_working, bool):
+            raise ValueError("search.prefer_last_working must be true or false")
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "SearchConfig":
+        if not data:
+            return cls()
+        return cls(
+            engines=data.get("engines", ["duckduckgo", "startpage", "bing", "ecosia"]),
+            engine_cooldown_minutes=data.get("engine_cooldown_minutes", 15),
+            prefer_last_working=data.get("prefer_last_working", True),
+            min_result_chars=data.get("min_result_chars", 800),
         )
 
 
@@ -601,6 +664,80 @@ class ChatConfig:
             turn_compaction_threshold_tokens=data.get("turn_compaction_threshold_tokens", 60000),
             single_message=SingleMessageConfig.from_dict(data.get("single_message")),
             read_receipts=data.get("read_receipts", True),
+        )
+
+
+@dataclass
+class FilesConfig:
+    """File tools configuration (file_read / file_write / file_edit).
+
+    read_max_chars: max chars file_read returns per call (byte budget for the
+        selected slice); must stay below chat.tool_result_max_chars so the
+        harness' blind cut never fires on a file read.
+    backup_enabled: keep a rotating backup of the previous file content before
+        overwriting via file_write/file_edit (stored under .backups/).
+    backup_keep: how many backups to keep per original path (0 = none).
+    shrink_guard_ratio: refuse a file_write that shrinks the file by more than
+        this fraction (0.5 = new content must be >= 50% of old size);
+        0 disables the guard entirely.
+    """
+    read_max_chars: int = 6000
+    backup_enabled: bool = True
+    backup_keep: int = 3
+    shrink_guard_ratio: float = 0.5
+    _effective_read_max_chars: int = field(init=False, repr=False)
+    _effective_backup_keep: int = field(init=False, repr=False)
+    _effective_shrink_guard_ratio: float = field(init=False, repr=False)
+
+    def __post_init__(self):
+        if self.read_max_chars < 1000:
+            LOG.warning(
+                "files.read_max_chars=%d is below the floor of 1000; "
+                "clamping to 1000. Update config/agent.yaml to silence this warning.",
+                self.read_max_chars,
+            )
+            self._effective_read_max_chars = 1000
+        else:
+            self._effective_read_max_chars = self.read_max_chars
+        if self.backup_keep < 0:
+            LOG.warning(
+                "files.backup_keep=%d is negative; clamping to 0.",
+                self.backup_keep,
+            )
+            self._effective_backup_keep = 0
+        else:
+            self._effective_backup_keep = self.backup_keep
+        if not (0 <= self.shrink_guard_ratio < 1):
+            clamped = max(0, min(self.shrink_guard_ratio, 0.99))
+            LOG.warning(
+                "files.shrink_guard_ratio=%r is outside [0, 1); clamping to %r.",
+                self.shrink_guard_ratio, clamped,
+            )
+            self._effective_shrink_guard_ratio = clamped
+        else:
+            self._effective_shrink_guard_ratio = self.shrink_guard_ratio
+
+    @property
+    def effective_read_max_chars(self) -> int:
+        return self._effective_read_max_chars
+
+    @property
+    def effective_backup_keep(self) -> int:
+        return self._effective_backup_keep
+
+    @property
+    def effective_shrink_guard_ratio(self) -> float:
+        return self._effective_shrink_guard_ratio
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "FilesConfig":
+        if not data:
+            return cls()
+        return cls(
+            read_max_chars=data.get("read_max_chars", 6000),
+            backup_enabled=data.get("backup_enabled", True),
+            backup_keep=data.get("backup_keep", 3),
+            shrink_guard_ratio=data.get("shrink_guard_ratio", 0.5),
         )
 
 
@@ -881,11 +1018,13 @@ class Config:
     vllm: VllmConfig = field(default_factory=VllmConfig)
     signal: SignalConfig = field(default_factory=SignalConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
     stt: SttConfig = field(default_factory=SttConfig)
     image_gen: ImageGenConfig = field(default_factory=ImageGenConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     chat: ChatConfig = field(default_factory=ChatConfig)
+    files: FilesConfig = field(default_factory=FilesConfig)
     cron: CronConfig = field(default_factory=CronConfig)
     consent: ConsentConfig = field(default_factory=ConsentConfig)
     voice_calls: VoiceCallsConfig = field(default_factory=VoiceCallsConfig)
@@ -906,11 +1045,13 @@ class Config:
             vllm=VllmConfig.from_dict(data.get("vllm")),
             signal=SignalConfig.from_dict(data.get("signal")),
             browser=BrowserConfig.from_dict(data.get("browser")),
+            search=SearchConfig.from_dict(data.get("search")),
             stt=SttConfig.from_dict(data.get("stt")),
             image_gen=ImageGenConfig.from_dict(data.get("image_gen")),
             tts=TTSConfig.from_dict(data.get("tts")),
             auth=AuthConfig.from_dict(data.get("auth")),
             chat=ChatConfig.from_dict(data.get("chat")),
+            files=FilesConfig.from_dict(data.get("files")),
             cron=CronConfig.from_dict(data.get("cron")),
             consent=ConsentConfig.from_dict(data.get("consent")),
             voice_calls=VoiceCallsConfig.from_dict(data.get("voice_calls")),
@@ -1044,6 +1185,16 @@ def _apply_env_overrides(cfg: Config) -> Config:
     LOG.info(f"CONFIG: chat.tool_result_max_chars={cfg.chat.effective_tool_result_max_chars}")
     LOG.info(f"CONFIG: chat.history_tool_result_max_chars={cfg.chat.history_tool_result_max_chars}")
     LOG.info(f"CONFIG: chat.turn_compaction_threshold_tokens={cfg.chat.turn_compaction_threshold_tokens}")
+    LOG.info(f"CONFIG: files.read_max_chars={cfg.files.effective_read_max_chars}")
+    LOG.info(f"CONFIG: files.backup_enabled={cfg.files.backup_enabled}, backup_keep={cfg.files.effective_backup_keep}")
+    LOG.info(f"CONFIG: files.shrink_guard_ratio={cfg.files.effective_shrink_guard_ratio}")
+    if cfg.files.effective_read_max_chars >= cfg.chat.effective_tool_result_max_chars:
+        LOG.warning(
+            "files.read_max_chars=%d is >= chat.tool_result_max_chars=%d; "
+            "the harness truncation cap will fire before file_read's own budget. "
+            "Lower files.read_max_chars or raise chat.tool_result_max_chars.",
+            cfg.files.effective_read_max_chars, cfg.chat.effective_tool_result_max_chars,
+        )
     if cfg.backend == "vllm":
         model_str = cfg.vllm.model or "(auto)"
         LOG.info(f"CONFIG: vllm.host={cfg.vllm.host}, vllm.model={model_str}")
@@ -1079,7 +1230,7 @@ config = load_config()
 # Config sections whose new values are hot-applied by a reload (logging.level is
 # handled separately). Every other changed section is reported as "restart
 # required" and left untouched on the live object.
-HOT_SECTIONS = ("auth", "chat", "agent", "consent")
+HOT_SECTIONS = ("auth", "chat", "files", "agent", "consent", "search")
 # webui: hot-applied except these fields (the API server binds once at startup).
 WEBUI_RESTART_FIELDS = ("enabled", "api_host", "api_port")
 
@@ -1107,6 +1258,14 @@ def _validate_reloaded(new: Config) -> list[str]:
             v = getattr(new.chat, f.name)
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 errors.append(f"chat.{f.name} must be an integer > 0")
+    if not isinstance(new.files.read_max_chars, int) or isinstance(new.files.read_max_chars, bool) or new.files.read_max_chars < 1000:
+        errors.append(f"files.read_max_chars must be an integer >= 1000 (got {new.files.read_max_chars!r})")
+    if not isinstance(new.files.backup_enabled, bool):
+        errors.append("files.backup_enabled must be true or false")
+    if not isinstance(new.files.backup_keep, int) or isinstance(new.files.backup_keep, bool) or new.files.backup_keep < 0:
+        errors.append(f"files.backup_keep must be an integer >= 0 (got {new.files.backup_keep!r})")
+    if isinstance(new.files.shrink_guard_ratio, bool) or not isinstance(new.files.shrink_guard_ratio, (int, float)) or not (0 <= new.files.shrink_guard_ratio < 1):
+        errors.append(f"files.shrink_guard_ratio must be a number in [0, 1) (got {new.files.shrink_guard_ratio!r})")
     sm = new.chat.single_message
     if sm.mode not in MESSAGE_MODES:
         errors.append(f"chat.single_message.mode must be one of {', '.join(MESSAGE_MODES)}")
