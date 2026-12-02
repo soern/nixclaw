@@ -52,6 +52,23 @@ browser:
   # (headless/CDP-driven Chromium reports true — a top automation signal).
   # Set false only if a site needs the real value. Default true.
   # hide_automation: true
+  # Context-level fingerprint settings (applied to newly created browser
+  # contexts only; a restart is needed for a changed value to take effect).
+  # locale: "en-US"
+  # accept_language: "en-US,en;q=0.9"   # sent as Accept-Language header
+  # timezone: "Europe/London"
+
+# web_search engine fallback chain. Hot-reloadable (pure data, read per call).
+# Ordered list: the first engine that returns usable results wins. Blocked
+# engines are skipped for engine_cooldown_minutes. If an engine worked for
+# you last, prefer_last_working puts it first next time.
+# min_result_chars: a results page shorter than this is treated as a block
+# (catches empty/error pages without needing exact markers).
+# search:
+#   engines: ["duckduckgo", "startpage", "bing", "ecosia"]
+#   engine_cooldown_minutes: 15
+#   prefer_last_working: true
+#   min_result_chars: 800
 
 # Speech-to-text transcription for inbound voice messages. The faster-whisper
 # server lives at `base_url` (env STT_BASE_URL overrides). See

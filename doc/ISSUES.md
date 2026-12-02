@@ -131,9 +131,25 @@ decides whether an inbound Signal message is handled:
   A one-line multi-statement script like `let x = 1; x` therefore returns
   nothing - use a newline or an explicit `return`. A word-boundary check for
   `return` would be more robust.
-- **`web_search` result extraction**: the tool returns the Bing results page
-  as an accessibility-tree snapshot. Small models sometimes miss the
-  snippets in it; a dedicated snippet extractor would give tighter output.
+- **`web_search` result extraction**: the tool returns the winning engine's
+  results page as an accessibility-tree snapshot (aria). Small models
+  sometimes miss the snippets in it; a dedicated snippet extractor would
+  give tighter output.
+- **`web_search` fingerprint leaks (residual)**: Playwright's context `locale`
+  overrides the `Accept-Language` header to the bare locale value (e.g.
+  `en-US`), so the configured q-value list
+  (`browser.accept_language: "en-US,en;q=0.9"`) is not sent verbatim - real
+  Chrome sends the full list. The `Sec-CH-UA` header is only sent in
+  automatic-User-Agent mode (`browser.user_agent` empty); with a pinned
+  UA, no client-hint brands are fabricated. See
+  `doc/PLAN-websearch-robustness.md` (amendment E).
+- **`web_search` engine memory is process-global**: `_last_working_engine`
+  (used by `search.prefer_last_working`) and the per-engine cooldown map are
+  shared across all channels/scopes (module-level in `tools/browse.py`).
+  Acceptable for v1 - the cooldown is the primary protection; per-channel
+  tracking would be more precise but adds state for little benefit.
+  Note: `reset()`/a full browser reconnect does NOT reset these, only the
+  per-scope homepage-priming flags (`browser_client.BrowserManager._primed`).
 
 ## Voice calls (experimental)
 

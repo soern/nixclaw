@@ -52,7 +52,7 @@ browser_navigate:
   params:
     url: The URL to open (e.g. 'example.com'). Leave empty to read the current page.
 web_search:
-  description: 'Search the web via Bing with automatic fallback to DuckDuckGo if blocked by CAPTCHA. Give it a plain question or keywords, it returns the search results as text. Example: query=''weather in Berlin tomorrow''. This is the ONLY tool needed for a search - do not call browser_navigate afterwards.'
+  description: 'Search the web. Tries a chain of search engines automatically (DuckDuckGo, Startpage, Bing, Ecosia by default) and returns the first set of usable results as text. Give it a plain question or keywords, it returns the search results. Example: query=''weather in Berlin tomorrow''. If all engines are blocked or time out, the error message names which engines were tried and which were left untried. This is the ONLY tool needed for a search - do not call browser_navigate afterwards.'
   params:
     query: The search query/question
 browser_screenshot:

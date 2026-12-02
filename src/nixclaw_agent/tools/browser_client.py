@@ -43,6 +43,9 @@ FALLBACK_CHROME_VERSION = "140.0.0.0"
 # real headful browsers never report navigator.webdriver true.
 _HIDE_AUTOMATION_SCRIPT = (
     "Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => false});"
+    "window.chrome = window.chrome || {runtime:{}, loadTimes:function(){}, csi:function(){}};"
+    "Object.defineProperty(Navigator.prototype, 'pdfViewerEnabled', {get: () => true});"
+    "Object.defineProperty(Navigator.prototype, 'deviceMemory', {get: () => 8});"
 )
 
 
@@ -60,6 +63,10 @@ class BrowserManager:
         self._contexts: dict[str, Any] = {}
         self._pages: dict[str, Any] = {}
         self._channels: dict[str, str] = {}
+        # Search-engine homepage priming state, keyed by scope. Cleared wherever
+        # a context is dropped (reset, close_scope, stale clear, context
+        # recreation in get_page) so a fresh context always re-priming.
+        self._primed: dict[str, set[str]] = {}
         # UA derived from the connected browser's real Chromium version
         # (see _build_user_agent); set on connect, cleared on reset/disconnect.
         self._derived_user_agent: Optional[str] = None
@@ -99,9 +106,11 @@ class BrowserManager:
         """Standard Chrome-for-Linux UA using the connected browser's version.
 
         Identical to what the same Chromium sends in headful mode, so the UA
-        agrees with the UA-Client-Hints headers Playwright already normalizes
-        and with the installed engine (no version mismatch a detector can
-        correlate).
+        matches the installed engine (no version mismatch a detector can
+        correlate). Note: Playwright's own UA-Client-Hints are NOT normalized
+        to match this UA (measured Sec-Ch-Ua still says "HeadlessChrome"), so
+        when the UA is auto-derived we additionally send a consistent
+        Sec-CH-UA header via set_extra_http_headers (see get_page).
         """
         try:
             version = str(self._browser.version) if self._browser is not None else ""
@@ -114,6 +123,27 @@ class BrowserManager:
             "(KHTML, like Gecko) Chrome/" + version + " Safari/537.36"
         )
 
+    def _sec_ch_ua(self) -> Optional[str]:
+        """Sec-CH-UA matching the auto-derived Chrome UA.
+
+        Only sent in automatic mode (browser.user_agent empty). If the operator
+        pinned an explicit UA, we don't fabricate brands for it.
+        """
+        try:
+            from ..config import config
+            if config.browser.user_agent:
+                return None  # explicit UA: don't fabricate client-hint brands
+        except Exception:
+            pass
+        try:
+            version = str(self._browser.version) if self._browser is not None else ""
+        except Exception:
+            version = ""
+        if not version or version == "0.0.0.0":
+            version = FALLBACK_CHROME_VERSION
+        major = version.split(".")[0]
+        return f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not)A;Brand";v="24"'
+
     async def _ensure_connected(self) -> None:
         async with self._connect_lock:
             if self._browser is not None and self._browser.is_connected():
@@ -122,6 +152,7 @@ class BrowserManager:
             self._contexts.clear()
             self._pages.clear()
             self._channels.clear()
+            self._primed.clear()
             if self._playwright is None:
                 from playwright.async_api import async_playwright
                 self._playwright = await async_playwright().start()
@@ -141,6 +172,7 @@ class BrowserManager:
             self._contexts.clear()
             self._pages.clear()
             self._channels.clear()
+            self._primed.clear()
             self._derived_user_agent = None
             if self._browser is not None:
                 try:
@@ -159,6 +191,8 @@ class BrowserManager:
             return page
         old_context = self._contexts.pop(scope, None)
         self._pages.pop(scope, None)
+        # A (re)created context has no session cookies -> priming must be redone.
+        self._primed.pop(scope, None)
         if old_context is not None:
             try:
                 await old_context.close()
@@ -169,9 +203,34 @@ class BrowserManager:
             state = load_storage_state(channel_id)
         except Exception as e:
             LOG.warning(f"Could not load storage state for {channel_id}: {e}")
+        try:
+            from ..config import config
+            locale = config.browser.locale
+            timezone_id = config.browser.timezone
+        except Exception:
+            locale = "en-US"
+            timezone_id = "Europe/London"
         context = await self._browser.new_context(
-            storage_state=state, user_agent=self.user_agent
+            storage_state=state, user_agent=self.user_agent,
+            locale=locale, timezone_id=timezone_id,
         )
+        # Additive header overrides: consistent Sec-CH-UA (auto-UA mode only)
+        # and the configured Accept-Language. Playwright's locale parameter
+        # also sets Accept-Language to the bare locale, so the q-value list is
+        # not sent verbatim (known limitation, see doc/ISSUES.md).
+        try:
+            headers: dict[str, str] = {}
+            from ..config import config
+            accept_language = config.browser.accept_language
+            if accept_language:
+                headers["Accept-Language"] = accept_language
+            sec_ch_ua = self._sec_ch_ua()
+            if sec_ch_ua:
+                headers["Sec-CH-UA"] = sec_ch_ua
+            if headers:
+                await context.set_extra_http_headers(headers)
+        except Exception as e:
+            LOG.debug(f"Could not set extra http headers: {e}")
         try:
             from ..config import config
             hide_automation = config.browser.hide_automation
@@ -215,6 +274,7 @@ class BrowserManager:
         context = self._contexts.pop(scope, None)
         self._pages.pop(scope, None)
         self._channels.pop(scope, None)
+        self._primed.pop(scope, None)
         if context is not None:
             # Best-effort: cookies set since the last navigation (e.g. via
             # evaluate) would otherwise be lost. Chat scope only.
@@ -240,8 +300,59 @@ class BrowserManager:
         await self.reset()
 
     # ------------------------------------------------------------------
+    # Search-engine priming state (Tier 1 session hygiene)
+    # ------------------------------------------------------------------
+
+    def is_primed(self, scope: str, engine: str) -> bool:
+        """Whether the engine's homepage was already visited in this scope's context."""
+        return engine in self._primed.get(scope, set())
+
+    def mark_primed(self, scope: str, engine: str) -> None:
+        self._primed.setdefault(scope, set()).add(engine)
+
+    # ------------------------------------------------------------------
     # Operations
     # ------------------------------------------------------------------
+
+    async def page_inner_text(self, channel_id: str, scope: Optional[str] = None) -> str:
+        """Fetch the body's innerText (visible text only, no aria padding).
+
+        Used for search-result classification: aria snapshots are padded with
+        base64 /ck/a? redirect URLs which would defeat a length threshold.
+        """
+        page = await self.get_page(channel_id, scope)
+        try:
+            text = await page.evaluate(
+                "() => (document.body ? document.body.innerText : '')"
+            )
+        except Exception:
+            return ""
+        return text or ""
+
+    async def navigate_for_search(
+        self,
+        channel_id: str,
+        url: str,
+        scope: Optional[str] = None,
+        timeout_ms: int = 10000,
+    ) -> tuple[Optional[int], str, str]:
+        """Navigate to a search URL and return (status, aria snapshot, innerText).
+
+        Uses a shortened navigation timeout suitable for the web_search chain
+        budget (the whole chain is bounded by asyncio.wait_for in browse.py).
+        """
+        page = await self.get_page(channel_id, scope)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        # Best-effort wait for network idle; don't fail if it times out.
+        try:
+            await page.wait_for_load_state("networkidle", timeout=2000)
+        except Exception:
+            pass
+        await self.save_state(channel_id, scope)
+        status = response.status if response is not None else None
+        snapshot = await self.snapshot(channel_id, http_status=status, scope=scope)
+        inner_text = await self.page_inner_text(channel_id, scope)
+        return status, snapshot, inner_text
 
     async def navigate(self, channel_id: str, url: str, scope: Optional[str] = None) -> str:
         page = await self.get_page(channel_id, scope)

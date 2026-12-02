@@ -12,6 +12,18 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from nixclaw_agent.tools import browse
 
 
+@pytest.fixture(autouse=True)
+def _reset_search_state():
+    """Reset module-level web_search health memory (leaks across tests)."""
+    browse._last_working_engine = None
+    browse._engine_blocked_until.clear()
+    browse.manager._primed.clear()
+    yield
+    browse._last_working_engine = None
+    browse._engine_blocked_until.clear()
+    browse.manager._primed.clear()
+
+
 CAPTCHA_PAGE = "Page: Bing\nURL: https://bing.com\n\nPlease verify you are human to continue"
 NORMAL_PAGE = "Page: Example\nURL: https://example.com\n\nExample Domain"
 
@@ -35,8 +47,10 @@ class TestBrowserNavigateCaptcha:
         assert "Example Domain" in result.output
 
     async def test_web_search_returns_captcha_error_on_captcha_page(self):
-        with patch.object(browse.manager, "navigate", AsyncMock(return_value=CAPTCHA_PAGE)):
-            result = await browse.web_search("anything", channel_id="cap_search_ch")
+        captcha_result = (200, CAPTCHA_PAGE, "Please verify you are human to continue")
+        with patch.object(browse.manager, "navigate", AsyncMock(return_value="primed")):
+            with patch.object(browse.manager, "navigate_for_search", AsyncMock(return_value=captcha_result)):
+                result = await browse.web_search("anything", channel_id="cap_search_ch")
         assert not result.success
         assert "CAPTCHA" in result.error
 
@@ -70,54 +84,68 @@ class TestBrowserNavigateCaptcha:
 
 @pytest.mark.asyncio
 class TestWebSearchDDGFallback:
-    async def test_web_search_falls_back_to_ddg_on_bing_captcha(self):
-        """When Bing returns CAPTCHA, web_search should retry with DuckDuckGo."""
-        bing_captcha_page = "Page: Bing\nURL: https://bing.com\n\nPlease verify you are human"
-        ddg_normal_page = "Page: DuckDuckGo\nURL: https://html.duckduckgo.com/html/?q=test\n\nSearch results"
+    async def test_web_search_falls_back_to_next_engine_on_block(self):
+        """When the first engine is blocked, web_search should try the next engine."""
+        ddg_blocked = (
+            200,
+            "Page: DuckDuckGo\nURL: https://html.duckduckgo.com/html/?q=test\n\nPlease verify you are human",
+            "Please verify you are human",
+        )
+        startpage_results_text = "Search result text. " * 50  # > 800 chars
+        startpage_results = (
+            200,
+            f"Page: Startpage\nURL: https://www.startpage.com/sp/search?query=test\n\n{startpage_results_text}",
+            startpage_results_text,
+        )
 
         call_count = {"n": 0}
 
-        async def navigate_side_effect(channel_id, url, scope=None):
+        async def navigate_for_search_side_effect(channel_id, url, scope=None, timeout_ms=10000):
             call_count["n"] += 1
-            if "bing.com" in url:
-                return bing_captcha_page
-            elif "duckduckgo.com" in url:
-                return ddg_normal_page
-            return "unexpected"
+            if "duckduckgo.com" in url:
+                return ddg_blocked
+            elif "startpage.com" in url:
+                return startpage_results
+            return (200, "unexpected", "unexpected")
 
-        with patch.object(browse.manager, "navigate", AsyncMock(side_effect=navigate_side_effect)):
-            result = await browse.web_search("test query", channel_id="ddg_fallback_ch")
+        with patch.object(browse.manager, "navigate", AsyncMock(return_value="primed")):
+            with patch.object(browse.manager, "navigate_for_search", AsyncMock(side_effect=navigate_for_search_side_effect)):
+                result = await browse.web_search("test query", channel_id="ddg_fallback_ch")
 
         assert result.success
-        assert "Search results" in result.output
-        assert call_count["n"] == 2  # Called twice: Bing then DDG
+        assert "Search result text" in result.output
+        assert call_count["n"] == 2  # DDG blocked, startpage succeeded
 
-    async def test_web_search_returns_error_if_both_engines_captcha(self):
-        """When both Bing and DDG return CAPTCHA, web_search should return error."""
-        captcha_page = "Page: Engine\n\nPlease verify you are human"
+    async def test_web_search_returns_error_if_all_engines_blocked(self):
+        """When all engines return CAPTCHA, web_search should return error."""
+        captcha_result = (
+            200,
+            "Page: Engine\n\nPlease verify you are human",
+            "Please verify you are human",
+        )
 
-        with patch.object(browse.manager, "navigate", AsyncMock(return_value=captcha_page)):
-            result = await browse.web_search("test query", channel_id="both_cap_ch")
+        async def navigate_for_search_side_effect(channel_id, url, scope=None, timeout_ms=10000):
+            return captcha_result
 
-        assert not result.success
-        assert "Both search engines" in result.error or "blocked" in result.error.lower()
-
-    async def test_web_search_returns_error_if_ddg_fallback_fails(self):
-        """When DDG fallback itself raises an exception, web_search should return error."""
-        bing_captcha_page = "Page: Bing\n\nPlease verify you are human"
-
-        async def navigate_side_effect(channel_id, url, scope=None):
-            if "bing.com" in url:
-                return bing_captcha_page
-            elif "duckduckgo.com" in url:
-                raise Exception("Network error")
-            return "unexpected"
-
-        with patch.object(browse.manager, "navigate", AsyncMock(side_effect=navigate_side_effect)):
-            result = await browse.web_search("test query", channel_id="ddg_fail_ch")
+        with patch.object(browse.manager, "navigate", AsyncMock(return_value="primed")):
+            with patch.object(browse.manager, "navigate_for_search", AsyncMock(side_effect=navigate_for_search_side_effect)):
+                result = await browse.web_search("test query", channel_id="all_cap_ch")
 
         assert not result.success
-        assert "CAPTCHA" in result.error or "blocked" in result.error.lower()
+        assert "blocked" in result.error.lower()
+
+    async def test_web_search_returns_error_if_engine_raises(self):
+        """When an engine raises an exception, web_search should continue and eventually error."""
+
+        async def navigate_for_search_side_effect(channel_id, url, scope=None, timeout_ms=10000):
+            raise Exception("Network error")
+
+        with patch.object(browse.manager, "navigate", AsyncMock(return_value="primed")):
+            with patch.object(browse.manager, "navigate_for_search", AsyncMock(side_effect=navigate_for_search_side_effect)):
+                result = await browse.web_search("test query", channel_id="ddg_fail_ch")
+
+        assert not result.success
+        assert "blocked" in result.error.lower()
 
 
 @pytest.mark.asyncio
@@ -133,8 +161,12 @@ class TestSiteLevelErrors:
 
     async def test_web_search_formats_cert_error_helpfully(self):
         """Certificate errors should include guidance."""
-        with patch.object(browse.manager, "navigate", AsyncMock(side_effect=Exception("ERR_CERT_AUTHORITY_INVALID"))):
-            result = await browse.web_search("test query", channel_id="cert_ch")
+        async def navigate_for_search_side_effect(channel_id, url, scope=None, timeout_ms=10000):
+            raise Exception("ERR_CERT_AUTHORITY_INVALID")
+
+        with patch.object(browse.manager, "navigate", AsyncMock(return_value="primed")):
+            with patch.object(browse.manager, "navigate_for_search", AsyncMock(side_effect=navigate_for_search_side_effect)):
+                result = await browse.web_search("test query", channel_id="cert_ch")
 
         assert not result.success
         assert "site-level problem" in result.error.lower() or "SSL" in result.error or "cert" in result.error.lower()

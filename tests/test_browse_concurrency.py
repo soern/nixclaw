@@ -7,6 +7,19 @@ from unittest.mock import patch, AsyncMock, MagicMock
 from src.nixclaw_agent.tools import browse
 
 
+@pytest.fixture(autouse=True)
+def _reset_search_state():
+    """Reset module-level web_search health memory (leaks across tests)."""
+    browse._last_working_engine = None
+    browse._engine_blocked_until.clear()
+    browse.manager._primed.clear()
+    yield
+    browse._last_working_engine = None
+    browse._engine_blocked_until.clear()
+    browse.manager._primed.clear()
+
+
+
 class TestGetLockCreation:
     """Test _get_lock creates and returns a lock for a given channel_id."""
 
@@ -187,7 +200,7 @@ class TestRunWithLockUsage:
             lock.release()
             return lock
 
-        with patch.object(browse, "_run", AsyncMock(return_value="Page: ok\nURL: x\n\nok")):
+        with patch.object(browse, "_run", AsyncMock(return_value=(200, "Page: ok\nURL: x\n\nok", "ok result " * 100))):
             with patch.object(browse, "_get_lock", track_get_lock):
                 result = await browse.web_search("test query", "lock_web_channel")
 
@@ -215,7 +228,7 @@ class TestRunWithLockUsage:
             return shared_lock_holder
 
         async def dummy_run(op):
-            return "Page: ok\nURL: x\n\nok"
+            return (200, "Page: ok\nURL: x\n\nok", "ok result " * 100)
 
         with patch.object(browse, "_run", dummy_run):
             with patch.object(browse, "_get_lock", serialized_get_lock):

@@ -354,7 +354,7 @@ ToolRegistry.get_tools_for_tier(tier: UserTier) -> list[Tool]
 | `browser_interact(action, target?, value?)` | click / type / press / back on the current page (Playwright selectors) | KNOWN+ |
 | `browser_screenshot(url?, filename?)` | Take screenshot, save PNG to channel attachments | KNOWN+ |
 | `browser_evaluate(script)` | Run JavaScript inside the page (page.evaluate; no Playwright API access) | KNOWN+ |
-| `web_search(query)` | Search the web | KNOWN+ |
+| `web_search(query)` | Search the web via a configurable engine fallback chain (`search.engines` config, default DuckDuckGo→Startpage→Bing→Ecosia); block detection via multilingual markers + innerText length guard; per-engine deadline (12 s) and overall chain deadline (38 s) | KNOWN+ |
 | `schedule_cron(prompt, when, summary, recurring?, interval_minutes?)` | Schedule task; `summary` is a required ~20-word description shown by `list_cronjobs` | PRIVILEGED |
 | `list_cronjobs(status?, job_id?)` | List scheduled jobs (id + summary + next run + status), or with `job_id` show one job's full prompt | PRIVILEGED |
 | `cancel_cronjob(job_id)` | Cancel scheduled job | PRIVILEGED |
@@ -903,9 +903,31 @@ See "Browser scopes" in the Concurrency Model section below. Every context is cr
 with `browser.user_agent`: by default (empty config) it is derived from the connected
 browser's real Chromium version and presented as a standard non-headless Chrome UA
 (Playwright's own UA advertises `HeadlessChrome` and many sites block it); a
-non-empty config value is used verbatim. When `browser.hide_automation` is on
-(default), every context also gets an init script forcing `navigator.webdriver`
-to false (CDP-driven Chromium reports true otherwise).
+non-empty config value is used verbatim. In automatic-User-Agent mode the context
+also gets a matching `Sec-CH-UA` header (Playwright does NOT normalize its own
+client hints to the UA override — sending the contradictory header is what
+triggered DuckDuckGo 403s); with a pinned UA, no brands are fabricated. When
+`browser.hide_automation` is on (default), every context gets an init script
+forcing `navigator.webdriver` to false plus `window.chrome`, `pdfViewerEnabled`
+and `deviceMemory` (CDP-driven Chromium otherwise leaks all of these).
+Contexts are created with `browser.locale`/`browser.timezone_id` and the
+configured `browser.accept_language` as an `Accept-Language` header (see the
+known limitation in `doc/ISSUES.md` re: Playwright's locale collapsing the
+q-value list).
+
+`web_search` uses a configurable engine fallback chain (`search.engines` in `agent.yaml`,
+shipped default: DuckDuckGo → Startpage → Bing → Ecosia). For each engine it primes the
+homepage once per scope when configured (`browser_client._primed`), navigates with a
+shortened 10 s timeout, and classifies the result on the body's **innerText** (not the aria
+snapshot, which is padded with redirect URLs): HTTP ≥ 400, a multilingual block-marker set
+(`BLOCK_MARKERS` in `browse.py`), or a length guard below `search.min_result_chars` all count
+as blocked. Blocked engines go into a per-engine cooldown (`search.engine_cooldown_minutes`,
+shared process-globally); `search.prefer_last_working` reorders the chain to start at the last
+engine that succeeded. Hard budgets: 12 s per engine, 38 s for the whole chain (inside the
+45 s tool budget); when the chain aborts, the error names the engines tried and the ones left
+untried. Contexts also get `browser.locale`/`timezone_id` and, in automatic-User-Agent mode,
+a matching `Sec-CH-UA` header (additive `set_extra_http_headers`; never sent when an explicit
+UA is pinned). Residual leaks: see "Browser tools" in `doc/ISSUES.md`.
 
 ---
 
@@ -2119,7 +2141,16 @@ signal:
 browser:
   ws_url: "ws://localhost:8931"     # Playwright server websocket; BROWSER_WS_URL env var overrides
   # user_agent: "..."               # Context User-Agent; empty (default) = auto: real Chromium version as a standard non-headless Chrome UA
-  # hide_automation: true           # per-context init script forcing navigator.webdriver=false
+  # hide_automation: true           # per-context init script forcing navigator.webdriver=false + window.chrome/pdfViewerEnabled/deviceMemory
+  # locale: "en-US"                 # BrowserContext locale (restart required; applies to newly created contexts)
+  # accept_language: "en-US,en;q=0.9"  # Accept-Language header (see doc/ISSUES.md: Playwright locale collapses q-value list)
+  # timezone: "Europe/London"       # BrowserContext timezone_id
+
+search:                             # web_search engine fallback chain; hot-reloadable, pure data read per call
+  # engines: ["duckduckgo", "startpage", "bing", "ecosia"]   # ordered chain; valid: duckduckgo, startpage, bing, ecosia, mojeek, yahoo
+  # engine_cooldown_minutes: 15     # skip a blocked engine for this long (0 = never skip)
+  # prefer_last_working: true       # start the chain at the engine that last succeeded
+  # min_result_chars: 800           # results page shorter than this = treated as blocked (language-independent)
 
 image_gen:
   enabled: false                    # kill switch; set true when the flux2 server is running

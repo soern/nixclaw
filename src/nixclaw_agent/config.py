@@ -409,6 +409,13 @@ class BrowserConfig:
     # still accepted so existing agent.yaml files keep loading; the former
     # BROWSER_LEASE_WAIT_TIMEOUT_SECONDS env var is ignored.
     lease_wait_timeout_seconds: int = 240
+    # Context-level settings applied to every newly created BrowserContext.
+    # These affect ALL browsing (web_search, browser_navigate, etc.).
+    # They are NOT hot-reloadable: a changed value applies only to contexts
+    # created after a restart.
+    locale: str = "en-US"
+    accept_language: str = "en-US,en;q=0.9"
+    timezone: str = "Europe/London"
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "BrowserConfig":
@@ -425,6 +432,62 @@ class BrowserConfig:
             user_agent=user_agent,
             hide_automation=hide_automation,
             lease_wait_timeout_seconds=data.get("lease_wait_timeout_seconds", 240),
+            locale=data.get("locale", "en-US"),
+            accept_language=data.get("accept_language", "en-US,en;q=0.9"),
+            timezone=data.get("timezone", "Europe/London"),
+        )
+
+
+# Engine names accepted in `search.engines`; must stay in sync with the
+# engine registry in tools/browse.py (ENGINES). Validated at load time.
+VALID_SEARCH_ENGINES = frozenset({"duckduckgo", "startpage", "bing", "ecosia", "mojeek", "yahoo"})
+
+
+@dataclass
+class SearchConfig:
+    """web_search engine fallback chain (tools/browse.py).
+
+    Pure data, read per call, so a /reload applies it immediately.
+    `engines` is the ordered fallback chain; each name must be a key in the
+    engine registry (browse.ENGINES). When an engine blocks a search it is
+    parked for `engine_cooldown_minutes`. `prefer_last_working` reorders the
+    chain to start at the engine that last returned results. `min_result_chars`
+    is the length guard: a results page shorter than this is treated as a
+    block regardless of wording.
+    """
+    engines: list[str] = field(default_factory=lambda: ["duckduckgo", "startpage", "bing", "ecosia"])
+    engine_cooldown_minutes: int = 15
+    prefer_last_working: bool = True
+    min_result_chars: int = 800
+
+    def __post_init__(self) -> None:
+        # Validated at load time so both startup and /reload reject bad values.
+        if not isinstance(self.engines, list) or not all(isinstance(e, str) and e for e in self.engines):
+            raise ValueError("search.engines must be a non-empty list of engine name strings")
+        if not self.engines:
+            raise ValueError("search.engines must not be empty")
+        unknown = [e for e in self.engines if e not in VALID_SEARCH_ENGINES]
+        if unknown:
+            raise ValueError(
+                f"search.engines has unknown engine name(s) {unknown}; "
+                f"valid: {sorted(VALID_SEARCH_ENGINES)}"
+            )
+        for name in ("engine_cooldown_minutes", "min_result_chars"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"search.{name} must be an integer >= 0")
+        if not isinstance(self.prefer_last_working, bool):
+            raise ValueError("search.prefer_last_working must be true or false")
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "SearchConfig":
+        if not data:
+            return cls()
+        return cls(
+            engines=data.get("engines", ["duckduckgo", "startpage", "bing", "ecosia"]),
+            engine_cooldown_minutes=data.get("engine_cooldown_minutes", 15),
+            prefer_last_working=data.get("prefer_last_working", True),
+            min_result_chars=data.get("min_result_chars", 800),
         )
 
 
@@ -955,6 +1018,7 @@ class Config:
     vllm: VllmConfig = field(default_factory=VllmConfig)
     signal: SignalConfig = field(default_factory=SignalConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
     stt: SttConfig = field(default_factory=SttConfig)
     image_gen: ImageGenConfig = field(default_factory=ImageGenConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
@@ -981,6 +1045,7 @@ class Config:
             vllm=VllmConfig.from_dict(data.get("vllm")),
             signal=SignalConfig.from_dict(data.get("signal")),
             browser=BrowserConfig.from_dict(data.get("browser")),
+            search=SearchConfig.from_dict(data.get("search")),
             stt=SttConfig.from_dict(data.get("stt")),
             image_gen=ImageGenConfig.from_dict(data.get("image_gen")),
             tts=TTSConfig.from_dict(data.get("tts")),
@@ -1165,7 +1230,7 @@ config = load_config()
 # Config sections whose new values are hot-applied by a reload (logging.level is
 # handled separately). Every other changed section is reported as "restart
 # required" and left untouched on the live object.
-HOT_SECTIONS = ("auth", "chat", "files", "agent", "consent")
+HOT_SECTIONS = ("auth", "chat", "files", "agent", "consent", "search")
 # webui: hot-applied except these fields (the API server binds once at startup).
 WEBUI_RESTART_FIELDS = ("enabled", "api_host", "api_port")
 
