@@ -23,6 +23,7 @@ from ..types import Tool, ToolResult
 if TYPE_CHECKING:
     from ..types import Context
 from .bash import effective_timeout as bash_effective_timeout
+from .paths import attachment_timeout_seconds
 
 
 def _serialize_for_debug(args: dict) -> dict:
@@ -48,6 +49,17 @@ def _get_required_tier(tool_name: str) -> Optional[UserTier]:
 TOOL_TIMEOUT_SECONDS = 30
 TOOL_TIMEOUT_OVERRIDES = {
     "analyze_image": 120,
+}
+# Per-tool notes appended to the timeout error string for tools whose failure
+# is ambiguous (the underlying operation may have succeeded). Tool error
+# messages deliberately stay in code (see AGENTS.md "Prompts"). `send_signal_attachment` is
+# KNOWN+ and also runs in cronjobs/subagents where there is no in-turn user to
+# ask, so the hint never says "ask the user" - it only says do not retry blind.
+TOOL_TIMEOUT_HINTS = {
+    "send_signal_attachment": (
+        " The upload may still have completed - the file can arrive anyway. "
+        "Do NOT retry blindly."
+    ),
 }
 # The 5 browser tools get a fixed per-tool operation budget instead of the
 # flat TOOL_TIMEOUT_SECONDS default (screenshots of heavy pages are slow).
@@ -387,6 +399,21 @@ class ToolRegistry:
                 # outer timeout must fire later, or it would discard that
                 # partial output (e.g. job IDs a loop had already submitted).
                 timeout = bash_effective_timeout(arguments.get("timeout")) + 5.0
+            elif tool_name == "send_signal_attachment":
+                # A flat override is wrong in BOTH directions here. The budget
+                # holds the channel's interactive lane + a task-semaphore slot
+                # for its whole duration, so a 20 KB thumbnail must NOT get a
+                # 300 s budget; but a 104 MB upload that takes ~31 s of
+                # throughput must NOT be killed by the flat 30 s default
+                # either - that is the duplicate-send bug (the upload succeeds
+                # at 31 s, the model sees a timeout and retries, delivering
+                # the file twice). Scale with file size via the paths helper
+                # (base 60 s, 3 s/MB, capped at 300 s = bash's max). The helper
+                # never raises and falls back to the base on any error.
+                timeout = attachment_timeout_seconds(
+                    arguments.get("filename"),
+                    (context.channel_id if context else None) or arguments.get("channel_id"),
+                )
             else:
                 timeout = TOOL_TIMEOUT_OVERRIDES.get(tool_name, TOOL_TIMEOUT_SECONDS)
             if asyncio.iscoroutinefunction(handler):
@@ -430,11 +457,15 @@ class ToolRegistry:
             self._record_failure(tool_name, arguments)
             if debug_logger:
                 debug_logger.record_error(f"tool_timeout:{tool_name}")
+            error_msg = f"Tool execution timed out after {timeout} seconds"
+            hint = TOOL_TIMEOUT_HINTS.get(tool_name)
+            if hint:
+                error_msg += hint
             return ToolResult(
                 name=tool_name,
                 success=False,
                 output=None,
-                error=f"Tool execution timed out after {timeout} seconds",
+                error=error_msg,
             )
         except Exception as e:
             LOG.error(f"Tool '{tool_name}' failed: {e}")

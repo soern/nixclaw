@@ -9,6 +9,7 @@ from ..path_safety import is_within_directory
 from ..signal import SignalClient
 from ..types import ToolResult
 from .paths import get_attachments_dir as _get_attachments_dir
+from .paths import attachment_timeout_seconds
 from .registry import get_current_turn_output
 
 LOG = logging.getLogger(__name__)
@@ -62,11 +63,19 @@ async def send_signal_attachment(filename: str, caption: Optional[str], channel_
 
         content_type = _get_content_type(filename)
 
+        # Compute httpx timeout as (outer budget - 10s margin) so the outer
+        # asyncio.wait_for fires first if the httpx call itself would exceed
+        # the budget. The 10s margin accounts for pre-httpx work (Path.read_bytes
+        # + base64.b64encode of the whole file, ~1.5s of event-loop block for
+        # 104 MB) so the outer wait_for doesn't fire before httpx.
+        httpx_timeout = max(attachment_timeout_seconds(filename, channel_id) - 10.0, 10.0)
+
         ts = await SIGNAL_CLIENT.send_attachment(
             recipient=channel_id,
             file_path=str(file_path),
             content_type=content_type,
             caption=caption if caption else None,
+            timeout=httpx_timeout,
         )
         # Single-message mode: this attachment message becomes the turn's
         # target, so later texts edit its caption instead of older messages.

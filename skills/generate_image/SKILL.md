@@ -22,7 +22,9 @@ Create new images from text prompts, or edit photos the user has sent.
    - `input_images` (optional): a list of filenames from the attachments/ directory to use as reference images for an edit. Send multiple files to combine/merge images (up to 8 by default, configurable via `image_gen.max_input_images`). A single filename string is also accepted.
    - `size` (optional): "WxH". Omit it for the default 1024x1024 (~12 s), which is fine for most images. Edits: omit it, so the output keeps the input image's aspect ratio. See Performance workflow for other sizes.
    - `steps`: leave it out. The current backend runs a fixed number of passes and ignores it.
-3. The tool returns a filename. Send it to the user with send_signal_attachment using that exact filename (add a short caption if you like).
+3. The tool returns a filename, sometimes followed by a note in parentheses (e.g. that the PNG has a transparent background). Send it to the user with send_signal_attachment using that exact filename, without the note (add a short caption if you like).
+
+**Transparent background:** say so explicitly in the prompt (e.g. "transparent background, alpha channel"); the result is then an RGBA PNG and the tool output says how much of it is transparent. When you look at such an image, transparent areas are shown on white; the file itself keeps its transparency.
 
 ## Performance workflow
 

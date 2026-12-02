@@ -5,17 +5,21 @@ an existing image from the channel's attachments/ directory. The main agent
 composes the prompt itself; this tool does not rewrite it.
 
 On success the PNG is written to the channel's attachments/ directory and
-only the bare filename is returned, so the LLM can pass it straight to
-send_signal_attachment.
+the filename is returned first, so the LLM can pass it straight to
+send_signal_attachment. A parenthesised note may follow (steps clamped,
+transparent background).
 """
 
+import io
 import logging
 import random
 from datetime import datetime
 from typing import Optional
 
+from .. import prompts
 from ..config import config, normalize_image_steps
 from ..imagegen import FluxImageClient, ImageGenConcurrencyLimitError, ImageGenError
+from ..image_alpha import alpha_transparent_fraction
 from ..types import ToolResult
 from .paths import get_attachments_dir
 
@@ -26,6 +30,33 @@ _TOOL_NAME = "generate_image"
 
 def _error(msg: str) -> ToolResult:
     return ToolResult(name=_TOOL_NAME, success=False, output=None, error=msg)
+
+
+def _transparency_note(data: bytes) -> Optional[str]:
+    """Return a short note if the PNG has transparent pixels, else None.
+
+    The agent otherwise has no way to know the image kept its alpha channel
+    (the chat model can't see alpha). Never raises: inspection problems
+    just mean no note."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            fraction = alpha_transparent_fraction(im)
+        if not fraction:
+            return None
+        return prompts.current().render(
+            "generated-image-transparency", percent=_format_percent(fraction)
+        )
+    except Exception as e:
+        LOG.debug(f"generate_image: transparency inspection failed: {e}")
+        return None
+
+
+def _format_percent(fraction: float) -> str:
+    """Whole percent, but never round a non-zero fraction down to 0%."""
+    pct = round(fraction * 100)
+    return str(pct) if pct > 0 else "<1"
 
 
 async def generate_image(
@@ -109,7 +140,15 @@ async def generate_image(
             return _error("Invalid filename: must be a plain filename without directory parts")
         filepath.write_bytes(generated)
 
-        output = f"{filepath.name} (steps clamped to {config.image_gen.max_steps})" if clamped else filepath.name
+        notes = []
+        if clamped:
+            notes.append(f"steps clamped to {config.image_gen.max_steps}")
+        transparency = _transparency_note(generated)
+        if transparency:
+            notes.append(transparency)
+        # The filename always comes first so it stays extractable for
+        # send_signal_attachment; notes follow in one parenthesised suffix.
+        output = f"{filepath.name} ({'; '.join(notes)})" if notes else filepath.name
         return ToolResult(name=_TOOL_NAME, success=True, output=output, error=None)
     except Exception as e:
         LOG.error(f"generate_image failed: {e}")

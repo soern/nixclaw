@@ -63,6 +63,14 @@ context_exceeded: "You have exceeded the context window. Please provide your fin
 # Prompt sent with an image to the vision model.
 analyze_image: "Analyze this image. User's question: {{query}}"
 
+# Sent as a text part right after an image with transparent pixels: the chat
+# model can't see alpha, so the image is shown composited onto white.
+image_alpha_note: "Note: this image has an alpha channel; its transparent areas ({{percent}}% of pixels) were shown on white for viewing. The original file is still a transparent image."
+
+# Appended (in parentheses, after the filename) to generate_image's output
+# when the generated PNG has transparent pixels.
+generated_image_transparency: "RGBA PNG with transparency: {{percent}}% of pixels transparent; transparent areas may look black or white when viewed, but the alpha channel is intact"
+
 # Browser tool error guidance (returned to the model as tool error text).
 selector_help: |-
   No element matched the selector. Accepted selector forms: CSS ('#id', '.class', 'input[name=q]'), text ('text=Sign in'), or role ('role=button[name="Submit"]').
